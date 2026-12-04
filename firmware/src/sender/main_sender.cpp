@@ -8,14 +8,14 @@
 // Sendemodul im Briefkasten (Heltec Wireless Stick Lite V3, ESP32-S3).
 // Ablauf pro Zyklus: Aufwachen, Akkuspannung und Distanz messen,
 // bei Ereignis verschluesselte LoRa-Nachricht senden, Zustaende im
-// RTC-RAM sichern und fuer eine Stunde in den Deep Sleep wechseln.
+// RTC-RAM sichern und fuer zwei Stunden in den Deep Sleep wechseln.
 //
 // Handshake: Ereignismeldungen (STATUS ...) tragen eine zufaellige
 // Nonce und werden vom Gateway mit "ACK #NONCE" quittiert. Bleibt die
 // Quittung aus, wird bis zu ACK_RETRIES mal wiederholt. Erst nach
 // erfolgreicher Quittung wird das zugehoerige Flag im RTC-RAM gesetzt,
 // andernfalls wiederholt der naechste Weckzyklus die Meldung. SYNC-
-// Pakete bleiben bewusst unquittiert, da sie stuendlich erneuert werden.
+// Pakete bleiben bewusst unquittiert, da sie jeden Zyklus erneuert werden.
 
 #include <Arduino.h>
 #include <Wire.h>
@@ -53,7 +53,7 @@ static const uint16_t DIST_THRESH_FULL  = 58;   // mm, Brief erkannt
 static const uint16_t DIST_THRESH_EMPTY = 60;   // mm, Kasten geleert
 static const float    BATT_THRESH_LOW   = 3.45; // V, Warnung ausloesen
 static const float    BATT_THRESH_HIGH  = 3.60; // V, Warnung zuruecksetzen
-static const uint64_t SLEEP_US          = 3600ULL * 1000000ULL; // 1 Stunde
+static const uint64_t SLEEP_US          = 7200ULL * 1000000ULL; // 2 Stunden
 static const uint32_t RX_WINDOW_MS      = 2000; // Empfangsfenster nach SYNC
 
 // Handshake-Parameter fuer Ereignismeldungen
@@ -335,7 +335,7 @@ void setup() {
     // 3. SYNC-Paket mit aktuellem Zustand an das Gateway senden.
     // Es dient dem Portal (Flags, Akkuspannung, Distanz) und oeffnet
     // zugleich das Zeitfenster fuer ferngesteuerte Kommandos.
-    // Bewusst ohne Handshake: SYNC wird stuendlich erneuert.
+    // Bewusst ohne Handshake: SYNC wird jeden Zyklus erneuert.
     sendSync(voltage, distance);
 
     // 4. Kurzes Empfangsfenster fuer ein vorgemerktes Reset-Kommando

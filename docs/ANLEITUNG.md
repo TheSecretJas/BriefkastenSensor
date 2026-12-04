@@ -90,8 +90,8 @@ Das Gateway zuerst einrichten, damit es bereitsteht, sobald der Sender das erste
 
 ## 6. Alltagsbetrieb und Stolpersteine
 
-- Der Sender meldet sich stündlich per SYNC; "Letzter Kontakt" im Portal sollte nie deutlich über 60 Minuten steigen. Tut er es doch, ist Akku oder Funkstrecke zu prüfen.
-- Ein Klick auf den Reset-Button wirkt erst beim nächsten stündlichen Kontakt (maximal 1 h Verzögerung); das ist konstruktionsbedingt, da der Sender dazwischen tief schläft.
+- Der Sender meldet sich alle zwei Stunden per SYNC; "Letzter Kontakt" im Portal sollte nie deutlich über 120 Minuten steigen. Tut er es doch, ist Akku oder Funkstrecke zu prüfen.
+- Ein Klick auf den Reset-Button wirkt erst beim nächsten Kontakt des Senders (maximal 2 h Verzögerung); das ist konstruktionsbedingt, da der Sender dazwischen tief schläft.
 - Konfigurationsänderungen im Portal (WLAN, SMTP, Empfänger) lösen einen Neustart des Gateways aus. Der AES-Schlüssel ist bewusst nur über eine erneute Provisionierung änderbar und muss dann auf BEIDEN Chips erneuert werden.
 - Ein Power-Cycle des Senders (Akku ab und wieder an) setzt beide Flags auf null.
 - Schlägt der E-Mail-Versand mit TLS-Fehlern fehl, zuerst prüfen, ob im Bootlog "Systemzeit gesetzt" erscheint (NTP braucht Internetzugang). Bleibt es bei Fehlern, könnte Google die Zertifikatskette gewechselt haben; dann `src/gateway/gts_root_r1.h` gemäß README aktualisieren.

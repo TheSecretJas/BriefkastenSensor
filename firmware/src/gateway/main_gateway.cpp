@@ -59,7 +59,11 @@ static const int PIN_LORA_BUSY = 13;
 
 static const uint32_t WDT_TIMEOUT_S = 15;
 static const uint32_t ALERT_HOLD_S  = 60;   // Anzeigedauer des Postalarms
-static const uint32_t BURST_WAIT_MS = 800;  // Wartezeit auf Folgepakete
+// Wartezeit auf Folgepakete eines Bursts. Muss laenger sein als das
+// Quittungsfenster des Senders (ACK_WAIT_MS = 2000 ms) plus Sendedauer
+// eines Pakets, damit eine Wiederholung nach verlorener Quittung noch
+// vor dem blockierenden E-Mail-Versand verarbeitet und quittiert wird.
+static const uint32_t BURST_WAIT_MS = 3000;
 
 // ------------------------------------------------------------
 // Globale Objekte und Zustaende
@@ -88,8 +92,12 @@ uint32_t last_evt_nonce = 0;
 // Aufgeschobener E-Mail-Versand: wird erst nach dem Abarbeiten
 // eines Paket-Bursts ausgefuehrt, damit Quittung und Reset-Kommando
 // die Empfangsfenster des Senders nicht verpassen
-String pending_subject;
-String pending_body;
+// Mehrere Ereignisse pro Burst moeglich (Akku und Post), daher Liste.
+struct PendingMail {
+    String subject;
+    String body;
+};
+std::vector<PendingMail> pending_mails;
 
 // RX-Flag wird in der Interruptroutine gesetzt
 volatile bool msg_flag = false;
@@ -318,8 +326,8 @@ static void handlePacket() {
             alert_active = true;
             alert_time = now;
             logUi("Neuer Postalarm", "Valid Alert");
-            pending_subject = "Posteinwurf";
-            pending_body = "Die Sensorik meldet einen Einwurf, neue Post liegt zur Abholung bereit.";
+            pending_mails.push_back({"Posteinwurf",
+                "Die Sensorik meldet einen Einwurf, neue Post liegt zur Abholung bereit."});
         }
 
     } else if (matchEvent(decoded, "STATUS BATTERY LOW", nonce)) {
@@ -329,8 +337,8 @@ static void handlePacket() {
         } else {
             last_evt_nonce = nonce;
             logUi("Batteriewarnung", "Batt Alert");
-            pending_subject = "Akku kritisch";
-            pending_body = "Die Akkuspannung am Sendemodul ist unter die kritische Schwelle gefallen. Bitte aufladen!";
+            pending_mails.push_back({"Akku kritisch",
+                "Die Akkuspannung am Sendemodul ist unter die kritische Schwelle gefallen. Bitte aufladen!"});
         }
 
     } else {
@@ -476,13 +484,15 @@ void loop() {
             delay(10);
         }
 
-        // Aufgeschobene E-Mail jetzt versenden
-        if (pending_subject.length() > 0) {
+        // Aufgeschobene E-Mails jetzt versenden
+        if (!pending_mails.empty()) {
             ensureNetwork();
-            mailer->dispatch(recipients, pending_subject, pending_body,
-                [](const String& c, const String& o) { logUi(c, o); });
-            pending_subject = "";
-            pending_body = "";
+            for (const PendingMail& m : pending_mails) {
+                esp_task_wdt_reset();
+                mailer->dispatch(recipients, m.subject, m.body,
+                    [](const String& c, const String& o) { logUi(c, o); });
+            }
+            pending_mails.clear();
             logUi("Sequenz abgeschlossen, zurueck in Bereitschaft", "RX Ready");
         }
     }

@@ -10,7 +10,7 @@ fertigen G-Code für den 3D-Druck.
 
 ## Funktionsweise
 
-Der Sender sitzt im Briefkasten und misst ein Mal pro Stunde per
+Der Sender sitzt im Briefkasten und misst alle zwei Stunden per
 Time-of-Flight-Sensor die Distanz zur Rückwand. Fällt die Distanz unter
 65 mm, liegt ein Brief im Kasten: der Sender schickt eine
 AES-verschlüsselte Meldung an das Gateway, das eine E-Mail an die
@@ -104,8 +104,10 @@ eigenen Slicer neu aufbereiten.
 
 Die Firmware ist als PlatformIO-Projekt mit drei Umgebungen organisiert:
 
-- `sender`: Deep-Sleep-Zyklus (1 h), Messung, Ereignis- und SYNC-Versand,
-  2-Sekunden-Empfangsfenster für Gateway-Kommandos. Zustandsflags liegen
+- `sender`: Deep-Sleep-Zyklus (2 h), Messung, Ereignis- und SYNC-Versand,
+  2-Sekunden-Empfangsfenster für Gateway-Kommandos. Ereignisse (Post,
+  Akku) werden per Handshake quittiert (Nonce, `ACK #NONCE`, bis zu drei
+  Versuche). Zustandsflags liegen
   im RTC-RAM; ein Power-Cycle setzt sie zurück.
 - `gateway`: LoRa-Empfang per Interrupt, E-Mail-Versand über Gmail
   (Port 465, TLS mit Zertifikatsprüfung gegen GTS Root R1, NTP-Zeitsync),
@@ -146,8 +148,8 @@ pio run -e gateway -t upload  # bzw. -e sender
 
 ## Betrieb
 
-- Der Sender meldet sich stündlich; "Letzter Kontakt" im Portal sollte
-  60 Minuten nicht deutlich überschreiten.
+- Der Sender meldet sich alle zwei Stunden; "Letzter Kontakt" im Portal
+  sollte 120 Minuten nicht deutlich überschreiten.
 - Akku laden: Deckel aus der Aufnahme nehmen, Akku bzw. Board per USB
   laden, Deckel wieder einsetzen und einmal RST drücken.
 - Ein Flag-Reset über das Portal wird beim nächsten stündlichen
