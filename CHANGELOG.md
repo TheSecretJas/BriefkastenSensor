@@ -1,6 +1,16 @@
 # Changelog
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+### Added
+* **Event Handshake:** Event messages (`STATUS NEW MAIL`, `STATUS BATTERY LOW`) now carry a random nonce and are acknowledged by the gateway with `ACK #NONCE`. The sender retries up to three times and only sets its RTC flag after a confirmed delivery; the gateway answers duplicates with a repeated ACK but processes them only once. Messages without a nonce (old sender firmware) are still accepted, so the gateway can be updated first.
+* **Climate History:** The web portal now shows 24-hour temperature and humidity charts (SVG, no external libraries) with daily min/max. The gateway samples the BME280 every 5 minutes into a 288-entry ring buffer in RTC memory, which survives software restarts (WiFi loss, config change, watchdog) but not a power loss. New endpoint `/api/history`. Recording requires a valid NTP time.
+### Changed
+* **Power Management:** Increased the deep-sleep interval from 1 h to 2 h.
+* **Gateway Burst Window:** Raised the wait for follow-up packets from 800 ms to 3 s, so a sender retry after a lost ACK is still acknowledged before the blocking email dispatch starts.
+### Fixed
+* **Multiple Events per Wake Cycle:** Battery and mail alerts arriving in the same burst now each trigger their own email; previously the second event overwrote the first.
+
 ## [2.1.1] - 2026-07-08
 ### Changed
 * **Changed:** Changed thresholds for mail detection
