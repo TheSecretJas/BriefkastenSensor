@@ -9,8 +9,48 @@
 #include "web_portal.h"
 #include <WiFi.h>
 #include <ESPmDNS.h>
+#include <time.h>
+#include "esp_attr.h"
 
 static const char* MDNS_HOSTNAME = "briefkastensensor";
+
+// ------------------------------------------------------------
+// Klimaverlauf als Ringpuffer im RTC-RAM. RTC_NOINIT_ATTR sorgt
+// dafuer, dass der Inhalt Software-Neustarts (WLAN-Ausfall,
+// Konfigurationsaenderung, Watchdog) uebersteht. Nach einem
+// Stromausfall ist der Speicher undefiniert, die Magic-Zahl und
+// die Grenzpruefung erkennen das und leeren den Puffer.
+// ------------------------------------------------------------
+static const uint32_t CLIMATE_LOG_MAGIC = 0xC11A7E01;
+
+struct ClimateLog {
+    uint32_t      magic;
+    uint16_t      head;   // naechste Schreibposition
+    uint16_t      count;  // Anzahl gueltiger Eintraege
+    ClimateSample samples[CLIMATE_LOG_LEN];
+};
+
+RTC_NOINIT_ATTR static ClimateLog climate_log;
+
+static void climateLogValidate() {
+    if (climate_log.magic != CLIMATE_LOG_MAGIC ||
+        climate_log.head >= CLIMATE_LOG_LEN ||
+        climate_log.count > CLIMATE_LOG_LEN) {
+        memset(&climate_log, 0, sizeof(climate_log));
+        climate_log.magic = CLIMATE_LOG_MAGIC;
+        Serial.println("Klimaverlauf: neuer leerer Puffer angelegt");
+    } else {
+        Serial.print("Klimaverlauf: ");
+        Serial.print(climate_log.count);
+        Serial.println(" Werte aus dem RTC-RAM uebernommen");
+    }
+}
+
+// Systemzeit nur nutzen, wenn NTP bereits eine plausible Zeit geliefert hat
+static bool clockValid(time_t& now) {
+    now = time(nullptr);
+    return now > 1700000000;
+}
 
 // ------------------------------------------------------------
 // HTML-Oberflaeche: eine Seite, Status per JSON alle 5 Sekunden.
@@ -34,6 +74,8 @@ static const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
  input{width:100%;box-sizing:border-box;padding:7px;margin:3px 0 10px;border:1px solid #bbb;border-radius:5px}
  label{font-size:.9em;color:#555}
  .note{font-size:.8em;color:#777}
+ .chart{width:100%;height:auto;display:block;margin:2px 0 10px}
+ .chart text{font-size:11px;fill:#777}
 </style>
 </head>
 <body>
@@ -48,7 +90,7 @@ static const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
  <div class="row"><span>Letzter Kontakt</span><span class="val" id="seen">-</span></div>
  <button id="btnReset" onclick="doReset()">Sender-Flags zur&uuml;cksetzen</button>
  <p class="note">Der Befehl wird im n&auml;chsten Empfangsfenster des Senders
- zugestellt (Sender meldet sich st&uuml;ndlich).</p>
+ zugestellt (Sender meldet sich alle zwei Stunden).</p>
 </div>
 
 <div class="card">
@@ -56,6 +98,16 @@ static const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
  <div class="row"><span>Temperatur</span><span class="val" id="temp">-</span></div>
  <div class="row"><span>Luftfeuchte</span><span class="val" id="hum">-</span></div>
  <div class="row"><span>Status</span><span class="val" id="status">-</span></div>
+</div>
+
+<div class="card">
+ <h2 style="margin-top:0">Verlauf (24 h)</h2>
+ <div class="row"><span>Temperatur</span><span class="note" id="tRange"></span></div>
+ <svg id="chT" class="chart" viewBox="0 0 500 170"></svg>
+ <div class="row"><span>Luftfeuchte</span><span class="note" id="hRange"></span></div>
+ <svg id="chH" class="chart" viewBox="0 0 500 170"></svg>
+ <p class="note">Ein Messwert alle 5 Minuten. Der Verlauf &uuml;bersteht
+ Neustarts des Gateways, nicht aber einen Stromausfall.</p>
 </div>
 
 <div class="card">
@@ -124,7 +176,64 @@ async function loadConfig(){
   document.getElementById('recipients').value=d.recipients;
  }catch(e){}
 }
-poll();loadConfig();setInterval(poll,5000);
+// Liniendiagramm als SVG: d = [[ms,wert],...], x-Achse letzte 24 h
+function drawChart(id,d,color,unit){
+ const svg=document.getElementById(id);
+ const W=500,H=170,L=38,R=8,T=8,B=22;
+ const now=Date.now(),x0=now-864e5;
+ let s='';
+ if(d.length<2){
+  svg.innerHTML='<text x="250" y="85" text-anchor="middle">noch zu wenig Messwerte</text>';
+  return;
+ }
+ let lo=Math.min(...d.map(p=>p[1])),hi=Math.max(...d.map(p=>p[1]));
+ const span=Math.max(hi-lo,2);
+ const step=[0.5,1,2,5,10,20].find(v=>span/v<=5)||20;
+ lo=Math.floor((lo-span*.05)/step)*step;hi=Math.ceil((hi+span*.05)/step)*step;
+ const X=t=>L+(t-x0)/864e5*(W-L-R);
+ const Y=v=>T+(hi-v)/(hi-lo)*(H-T-B);
+ for(let v=lo;v<=hi+1e-9;v+=step){
+  s+='<line x1="'+L+'" x2="'+(W-R)+'" y1="'+Y(v)+'" y2="'+Y(v)+'" stroke="#e3e3e3"/>';
+  s+='<text x="'+(L-4)+'" y="'+(Y(v)+4)+'" text-anchor="end">'+(+v.toFixed(1))+'</text>';
+ }
+ // Stundenmarken alle 3 Stunden zur vollen Stunde (Ortszeit des Browsers)
+ const h=new Date(x0);h.setMinutes(0,0,0);
+ for(let t=h.getTime()+36e5;t<now;t+=36e5){
+  const hr=new Date(t).getHours();
+  if(hr%3)continue;
+  s+='<line x1="'+X(t)+'" x2="'+X(t)+'" y1="'+T+'" y2="'+(H-B)+'" stroke="#eee"/>';
+  s+='<text x="'+X(t)+'" y="'+(H-6)+'" text-anchor="middle">'+hr+':00</text>';
+ }
+ // Linie, bei Luecken ueber 15 min neu ansetzen (Gateway war aus)
+ let path='',prev=null;
+ for(const p of d){
+  if(p[0]<x0)continue;
+  path+=(prev===null||p[0]-prev>9e5?'M':'L')+X(p[0]).toFixed(1)+' '+Y(p[1]).toFixed(1);
+  prev=p[0];
+ }
+ s+='<path d="'+path+'" fill="none" stroke="'+color+'" stroke-width="2" stroke-linejoin="round"/>';
+ svg.innerHTML=s;
+}
+function rangeText(d,unit){
+ if(!d.length)return "";
+ const v=d.map(p=>p[1]);
+ return "min "+Math.min(...v).toFixed(1)+" / max "+Math.max(...v).toFixed(1)+" "+unit;
+}
+async function loadHistory(){
+ try{
+  const r=await fetch('/api/history');
+  const j=await r.json();
+  // Zeitbasis des Gateways auf die Browseruhr umrechnen
+  const off=Date.now()-j.now*1000;
+  const t=j.s.map(e=>[e[0]*1000+off,e[1]/10]);
+  const h=j.s.map(e=>[e[0]*1000+off,e[2]/10]);
+  drawChart('chT',t,'#c0392b');
+  drawChart('chH',h,'#2b6cb0');
+  document.getElementById('tRange').textContent=rangeText(t,"\u00B0C");
+  document.getElementById('hRange').textContent=rangeText(h,"%");
+ }catch(e){}
+}
+poll();loadConfig();loadHistory();setInterval(poll,5000);setInterval(loadHistory,60000);
 </script>
 </body>
 </html>)HTML";
@@ -157,8 +266,11 @@ bool WebPortal::begin(NvsConfig* cfg, const String& password) {
     server_.on("/api/reset",  HTTP_POST, [this]() { handleApiReset(); });
     server_.on("/api/config", HTTP_GET,  [this]() { handleApiConfig(); });
     server_.on("/api/config", HTTP_POST, [this]() { handleApiConfig(); });
+    server_.on("/api/history", HTTP_GET, [this]() { handleApiHistory(); });
     server_.onNotFound([this]() { server_.send(404, "text/plain", "Nicht gefunden"); });
     server_.begin();
+
+    climateLogValidate();
 
     // mDNS: Portal unter http://briefkastensensor.local/ erreichbar
     if (MDNS.begin(MDNS_HOSTNAME)) {
@@ -176,6 +288,7 @@ bool WebPortal::begin(NvsConfig* cfg, const String& password) {
 
 void WebPortal::handle() {
     server_.handleClient();
+    sampleClimate();
 
     // Verzoegerten Neustart nach Konfigurationsaenderung ausfuehren
     if (restart_at_ms_ != 0 && millis() > restart_at_ms_) {
@@ -183,6 +296,42 @@ void WebPortal::handle() {
         delay(100);
         ESP.restart();
     }
+}
+
+// ------------------------------------------------------------
+// Klimawert in den Ringpuffer schreiben, sobald seit dem letzten
+// Eintrag das Messintervall verstrichen ist. Ohne gueltige NTP-Zeit
+// wird nicht aufgezeichnet, da sonst keine Zeitachse moeglich ist.
+// ------------------------------------------------------------
+void WebPortal::sampleClimate() {
+    static uint32_t last_check_ms = 0;
+    if (millis() - last_check_ms < 1000) return;
+    last_check_ms = millis();
+
+    time_t now;
+    if (!climate_ || !clockValid(now)) return;
+
+    if (climate_log.count > 0) {
+        uint16_t last = (climate_log.head + CLIMATE_LOG_LEN - 1) % CLIMATE_LOG_LEN;
+        uint32_t last_ts = climate_log.samples[last].ts;
+        // Uhr zurueckgesprungen (z. B. falscher NTP-Wert): Puffer verwerfen
+        if ((uint32_t)now < last_ts) {
+            climate_log.head = 0;
+            climate_log.count = 0;
+        } else if ((uint32_t)now - last_ts < CLIMATE_LOG_INTERVAL_S) {
+            return;
+        }
+    }
+
+    float temp, hum;
+    if (!climate_(temp, hum) || isnan(temp) || isnan(hum)) return;
+
+    ClimateSample& s = climate_log.samples[climate_log.head];
+    s.ts     = (uint32_t)now;
+    s.temp10 = (int16_t)lroundf(temp * 10.0f);
+    s.hum10  = (uint16_t)lroundf(constrain(hum, 0.0f, 100.0f) * 10.0f);
+    climate_log.head = (climate_log.head + 1) % CLIMATE_LOG_LEN;
+    if (climate_log.count < CLIMATE_LOG_LEN) climate_log.count++;
 }
 
 void WebPortal::updateRemote(uint8_t mail, uint8_t batt, float voltage, uint16_t distance) {
@@ -236,6 +385,40 @@ void WebPortal::handleApiStatus() {
     json += ",\"hum\":" + String(hum, 1);
     json += ",\"status\":\"" + jsonEscape(status_text_ ? *status_text_ : String("")) + "\"";
     json += "}";
+    server_.send(200, "application/json", json);
+}
+
+// ------------------------------------------------------------
+// Klimaverlauf als JSON: {"now":UNIX,"s":[[ts,temp10,hum10],...]}
+// aeltester Wert zuerst, nur Eintraege der letzten 24 Stunden
+// ------------------------------------------------------------
+void WebPortal::handleApiHistory() {
+    if (!requireAuth()) return;
+
+    time_t now;
+    bool valid = clockValid(now);
+
+    String json;
+    json.reserve(32 + climate_log.count * 24);
+    json = "{\"now\":" + String(valid ? (uint32_t)now : 0) + ",\"s\":[";
+    bool first = true;
+    if (valid) {
+        uint16_t start = (climate_log.head + CLIMATE_LOG_LEN - climate_log.count) % CLIMATE_LOG_LEN;
+        for (uint16_t i = 0; i < climate_log.count; i++) {
+            const ClimateSample& s = climate_log.samples[(start + i) % CLIMATE_LOG_LEN];
+            if ((uint32_t)now - s.ts > 86400UL) continue;
+            if (!first) json += ',';
+            first = false;
+            json += '[';
+            json += String(s.ts);
+            json += ',';
+            json += String(s.temp10);
+            json += ',';
+            json += String(s.hum10);
+            json += ']';
+        }
+    }
+    json += "]}";
     server_.send(200, "application/json", json);
 }
 

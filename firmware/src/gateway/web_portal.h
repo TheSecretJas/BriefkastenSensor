@@ -21,6 +21,17 @@
 #include <functional>
 #include "../common/nvs_config.h"
 
+// Klimaverlauf: ein Messwert alle 5 Minuten, 288 Werte = 24 Stunden.
+// Zeitstempel als Unix-Zeit (NTP), Werte als Zehntel (21.4 C -> 214).
+static const uint16_t CLIMATE_LOG_LEN        = 288;
+static const uint32_t CLIMATE_LOG_INTERVAL_S = 300;
+
+struct ClimateSample {
+    uint32_t ts;      // Unix-Zeit in Sekunden
+    int16_t  temp10;  // Temperatur in 0.1 C
+    uint16_t hum10;   // Luftfeuchte in 0.1 %
+};
+
 // Zuletzt bekannter Zustand des Sendemoduls
 struct RemoteState {
     bool     valid        = false;
@@ -60,6 +71,8 @@ private:
     void handleApiStatus();
     void handleApiReset();
     void handleApiConfig();
+    void handleApiHistory();
+    void sampleClimate();
 
     WebServer       server_{80};
     NvsConfig*      cfg_ = nullptr;
