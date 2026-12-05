@@ -516,14 +516,7 @@ void loop() {
     // Quittungen und Kommandos fuer den Sender Vorrang haben.
     if (portal.testMailPending() && !msg_flag) {
         ensureNetwork();
-        std::vector<String> targets;
-        if (portal.testMailToAll()) {
-            targets = recipients;
-        } else {
-            String self = cfg.readString("smtp_user");
-            if (self.length() > 0) targets.push_back(self);
-        }
-        mailer->dispatch(targets, "Testmail Briefkastensensor",
+        mailer->dispatch(recipients, "Testmail Briefkastensensor",
             "Dies ist eine Testnachricht aus dem Web-Portal des Gateways. "
             "Der E-Mail-Versand funktioniert.",
             [](const String& c, const String& o) { logUi(c, o); },

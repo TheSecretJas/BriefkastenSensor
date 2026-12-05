@@ -66,11 +66,10 @@ public:
     // Zugriff auf das Versandprotokoll des SMTP-Clients
     void attachMailer(const SmtpClient* mailer) { mailer_ = mailer; }
 
-    // Testmail: vom Portal angefordert, von der Hauptschleife ausgefuehrt,
-    // damit der blockierende Versand nicht im HTTP-Handler laeuft.
-    // to_all = true: an alle Empfaenger, sonst nur an das SMTP-Konto.
+    // Testmail an die Empfaengerliste: vom Portal angefordert, von der
+    // Hauptschleife ausgefuehrt, damit der blockierende Versand nicht
+    // im HTTP-Handler laeuft.
     bool testMailPending() const { return test_pending_; }
-    bool testMailToAll() const { return test_to_all_; }
     void clearTestMail() { test_pending_ = false; }
 
     // Statuszeile des Gateways (gleicher Text wie auf dem OLED)
@@ -96,7 +95,6 @@ private:
     volatile bool   reset_pending_ = false;
     const SmtpClient* mailer_ = nullptr;
     bool            test_pending_ = false;
-    bool            test_to_all_  = false;
     uint32_t        restart_at_ms_ = 0;
 };
 

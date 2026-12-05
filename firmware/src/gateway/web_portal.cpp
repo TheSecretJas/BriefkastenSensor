@@ -120,7 +120,6 @@ static const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
  <div class="row"><span>Betreff</span><span id="mlSubj">-</span></div>
  <div class="row"><span>Zeitpunkt</span><span id="mlTime">-</span></div>
  <table class="log" id="mlTable"></table>
- <label><input type="checkbox" id="testAll" style="width:auto;margin-right:6px">an alle Empf&auml;nger (sonst nur an das SMTP-Konto)</label><br>
  <button id="btnTest" onclick="doTest()">Testmail senden</button>
  <p class="note">Der Versand blockiert das Gateway f&uuml;r einige Sekunden.
  Eine in dieser Zeit eintreffende Meldung des Senders wird durch den
@@ -280,9 +279,8 @@ async function loadMailLog(){
  }catch(e){}
 }
 async function doTest(){
- const all=document.getElementById('testAll').checked;
- if(all&&!confirm("Testmail wirklich an alle Empf\u00E4nger senden?"))return;
- const r=await fetch('/api/testmail',{method:'POST',body:new URLSearchParams({all:all?1:0})});
+ if(!confirm("Testmail an alle Empf\u00E4nger senden?"))return;
+ const r=await fetch('/api/testmail',{method:'POST'});
  if(!r.ok)alert(await r.text());
  loadMailLog();
 }
@@ -526,10 +524,8 @@ void WebPortal::handleApiTestMail() {
         server_.send(409, "text/plain", "Es wird bereits eine Testmail gesendet.");
         return;
     }
-    test_to_all_  = server_.hasArg("all") && server_.arg("all") == "1";
     test_pending_ = true;
-    Serial.println(test_to_all_ ? "Portal: Testmail an alle Empfaenger angefordert"
-                                : "Portal: Testmail an SMTP-Konto angefordert");
+    Serial.println("Portal: Testmail an die Empfaenger angefordert");
     server_.send(200, "text/plain", "Testmail vorgemerkt");
 }
 
