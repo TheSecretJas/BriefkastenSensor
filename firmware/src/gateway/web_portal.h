@@ -11,7 +11,9 @@
 // letzter Kontakt) sowie das Raumklima an, erlaubt das Anpassen der
 // Konfiguration nach der initialen .env Provisionierung und stellt
 // einen Button zum ferngesteuerten Zuruecksetzen der Sender-Flags
-// bereit. Optional per HTTP Basic Auth geschuetzt (PORTAL_PASS).
+// bereit. Anzeige, Testmail und Flag-Reset sind ohne Anmeldung
+// erreichbar; Konfiguration und Firmware-Update erfordern bei gesetztem
+// Portal-Passwort (PORTAL_PASS oder im Portal gesetzt) eine Anmeldung.
 
 #ifndef WEB_PORTAL_H
 #define WEB_PORTAL_H

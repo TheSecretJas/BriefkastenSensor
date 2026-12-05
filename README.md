@@ -130,8 +130,11 @@ Pololu VL53L0X, mbedtls (AES, im ESP32-Framework enthalten).
   Google-Root-Zertifikate (GTS Root R1, R3, R4 und GlobalSign ECC
   Root CA R4, gültig bis 2036 bzw. 2038, siehe
   `firmware/src/gateway/google_roots.h`).
-- Das Web-Portal ist per HTTP Basic Auth geschützt (PORTAL_PASS in der
-  `.env`); gespeicherte Passwörter werden nie angezeigt.
+- Das Web-Portal ist ohne Anmeldung einsehbar; Testmail und Flag-Reset
+  sind ebenfalls offen. Konfiguration speichern und Firmware-Update
+  erfordern HTTP Basic Auth (Benutzer `admin`), sobald ein
+  Portal-Passwort gesetzt ist (`PORTAL_PASS` in der `.env` oder direkt
+  im Portal). Gespeicherte Passwörter werden nie angezeigt.
 - Bekannte Einschränkung: das Funkprotokoll enthält keinen
   Replay-Schutz. Ein mitgeschnittenes Paket könnte erneut gesendet
   werden und löst schlimmstenfalls eine überflüssige E-Mail oder ein

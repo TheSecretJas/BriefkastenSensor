@@ -170,8 +170,12 @@ static const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
   <input name="smtp_pass" type="password" autocomplete="new-password">
   <label>Empf&auml;nger (kommagetrennt)</label>
   <input name="recipients" id="recipients">
+  <label>Portal-Passwort f&uuml;r Konfiguration und Firmware (leer = unver&auml;ndert)</label>
+  <input name="portal_pass" type="password" autocomplete="new-password">
+  <p class="note" id="pwHint"></p>
   <button type="submit">Speichern und Neustart</button>
-  <p class="note">Der AES-Schl&uuml;ssel ist aus Sicherheitsgr&uuml;nden nur
+  <p class="note">Speichern erfordert das Portal-Passwort (Benutzer: admin).
+ Der AES-Schl&uuml;ssel ist aus Sicherheitsgr&uuml;nden nur
   &uuml;ber die .env Provisionierung &auml;nderbar.</p>
  </form>
 </div>
@@ -200,6 +204,8 @@ async function poll(){
   document.getElementById('hum').textContent=d.climate_ok?d.hum.toFixed(1)+" %":"-";
   document.getElementById('status').textContent=d.status;
   document.getElementById('fw').textContent=d.fw;
+  document.getElementById('pwHint').textContent=d.pw_set?"":
+   "Noch kein Portal-Passwort gesetzt: Konfiguration und Firmware sind f\u00FCr alle im WLAN \u00E4nderbar. Hier ein Passwort eintragen und speichern.";
   const b=document.getElementById('btnReset');
   b.disabled=d.reset_pending;
   b.textContent=d.reset_pending?"Reset wartet auf Sender...":"Sender-Flags zur\u00FCcksetzen";
@@ -209,8 +215,19 @@ async function doReset(){
  await fetch('/api/reset',{method:'POST'});
  poll();
 }
+// Vor schreibenden Aktionen anmelden: ein kleiner geschuetzter Request
+// loest den Login-Dialog des Browsers aus, bevor Daten gesendet werden
+async function ensureAuth(){
+ try{
+  const r=await fetch('/api/auth');
+  if(r.ok)return true;
+ }catch(e){}
+ alert("Anmeldung fehlgeschlagen. Benutzer: admin, Passwort: Portal-Passwort.");
+ return false;
+}
 async function saveConfig(ev){
  ev.preventDefault();
+ if(!await ensureAuth())return;
  const fd=new FormData(ev.target);
  const r=await fetch('/api/config',{method:'POST',body:new URLSearchParams(fd)});
  alert(await r.text());
@@ -321,10 +338,11 @@ async function doTest(){
  loadMailLog();
 }
 let otaBusy=false;
-function doOta(){
+async function doOta(){
  const f=document.getElementById('fwFile').files[0];
  const msg=document.getElementById('otaMsg');
  if(!f){alert("Bitte zuerst eine .bin-Datei ausw\u00E4hlen.");return;}
+ if(!await ensureAuth())return;
  if(!confirm("Firmware \""+f.name+"\" ("+(f.size/1024).toFixed(0)+" kB) auf das Gateway spielen?"))return;
  const prog=document.getElementById('otaProg');
  const btn=document.getElementById('btnOta');
@@ -372,7 +390,7 @@ bool WebPortal::begin(NvsConfig* cfg, const String& password) {
     pass_ = password;
 
     if (pass_.length() == 0) {
-        Serial.println("Warnung: Portal ohne Passwortschutz, PORTAL_PASS in .env setzen");
+        Serial.println("Warnung: Kein Portal-Passwort, Konfiguration und Firmware sind im LAN offen");
     }
 
     server_.on("/", HTTP_GET, [this]() { handleRoot(); });
@@ -383,6 +401,10 @@ bool WebPortal::begin(NvsConfig* cfg, const String& password) {
     server_.on("/api/history", HTTP_GET, [this]() { handleApiHistory(); });
     server_.on("/api/maillog", HTTP_GET, [this]() { handleApiMailLog(); });
     server_.on("/api/testmail", HTTP_POST, [this]() { handleApiTestMail(); });
+    server_.on("/api/auth", HTTP_GET, [this]() {
+        if (!requireAuth()) return;
+        server_.send(200, "text/plain", "ok");
+    });
     server_.on("/api/ota", HTTP_POST,
                [this]() { handleOtaFinish(); },
                [this]() { handleOtaUpload(); });
@@ -463,7 +485,9 @@ void WebPortal::updateRemote(uint8_t mail, uint8_t batt, float voltage, uint16_t
 }
 
 // ------------------------------------------------------------
-// HTTP Basic Auth, sofern ein Portal-Passwort hinterlegt ist
+// HTTP Basic Auth fuer schreibende Aktionen (Konfiguration, Firmware),
+// sofern ein Portal-Passwort hinterlegt ist. Anzeige, Testmail und
+// Flag-Reset sind bewusst ohne Anmeldung erreichbar.
 // ------------------------------------------------------------
 bool WebPortal::requireAuth() {
     if (pass_.length() == 0) return true;
@@ -475,12 +499,12 @@ bool WebPortal::requireAuth() {
 }
 
 void WebPortal::handleRoot() {
-    if (!requireAuth()) return;
+    // Ohne Anmeldung erreichbar (Anzeige bzw. harmlose Aktion)
     server_.send_P(200, "text/html", PAGE_HTML);
 }
 
 void WebPortal::handleApiStatus() {
-    if (!requireAuth()) return;
+    // Ohne Anmeldung erreichbar (Anzeige bzw. harmlose Aktion)
 
     // Letzter Kontakt in Sekunden, -1 wenn noch nie
     long seen_s = -1;
@@ -505,6 +529,7 @@ void WebPortal::handleApiStatus() {
     json += ",\"status\":\"" + jsonEscape(status_text_ ? *status_text_ : String("")) + "\"";
     json += ",\"fw\":\"" + String(FW_BUILD) + "\"";
     json += ",\"fw_id\":\"" + String(FW_ID) + "\"";
+    json += ",\"pw_set\":" + String(pass_.length() > 0 ? "true" : "false");
     json += "}";
     server_.send(200, "application/json", json);
 }
@@ -514,7 +539,7 @@ void WebPortal::handleApiStatus() {
 // aeltester Wert zuerst, nur Eintraege der letzten 24 Stunden
 // ------------------------------------------------------------
 void WebPortal::handleApiHistory() {
-    if (!requireAuth()) return;
+    // Ohne Anmeldung erreichbar (Anzeige bzw. harmlose Aktion)
 
     time_t now;
     bool valid = clockValid(now);
@@ -547,7 +572,7 @@ void WebPortal::handleApiHistory() {
 // Protokoll des letzten Versandzyklus als JSON
 // ------------------------------------------------------------
 void WebPortal::handleApiMailLog() {
-    if (!requireAuth()) return;
+    // Ohne Anmeldung erreichbar (Anzeige bzw. harmlose Aktion)
 
     time_t now;
     bool clock_ok = clockValid(now);
@@ -586,7 +611,7 @@ void WebPortal::handleApiMailLog() {
 // Testmail anfordern. Der Versand selbst laeuft in der Hauptschleife.
 // ------------------------------------------------------------
 void WebPortal::handleApiTestMail() {
-    if (!requireAuth()) return;
+    // Ohne Anmeldung erreichbar (Anzeige bzw. harmlose Aktion)
     if (test_pending_) {
         server_.send(409, "text/plain", "Es wird bereits eine Testmail gesendet.");
         return;
@@ -710,14 +735,16 @@ void WebPortal::handleOtaFinish() {
 }
 
 void WebPortal::handleApiReset() {
-    if (!requireAuth()) return;
+    // Ohne Anmeldung erreichbar (Anzeige bzw. harmlose Aktion)
     reset_pending_ = true;
     Serial.println("Portal: Flag-Reset vorgemerkt");
     server_.send(200, "text/plain", "Reset vorgemerkt");
 }
 
 void WebPortal::handleApiConfig() {
-    if (!requireAuth()) return;
+    // Lesen ist offen (nur unkritische Werte), Speichern erfordert
+    // bei gesetztem Portal-Passwort eine Anmeldung
+    if (server_.method() != HTTP_GET && !requireAuth()) return;
 
     if (server_.method() == HTTP_GET) {
         // Nur unkritische Werte ausliefern, Passwoerter niemals anzeigen
@@ -743,7 +770,7 @@ void WebPortal::handleApiConfig() {
             }
         }
     }
-    const char* secrets[] = {"wifi_pass", "smtp_pass"};
+    const char* secrets[] = {"wifi_pass", "smtp_pass", "portal_pass"};
     for (const char* key : secrets) {
         if (server_.hasArg(key)) {
             String val = server_.arg(key);
