@@ -22,6 +22,7 @@
 #include <WebServer.h>
 #include <functional>
 #include "../common/nvs_config.h"
+#include "../common/thresholds.h"
 #include "smtp_client.h"
 #include "climate_log.h"
 #include "weather_client.h"
@@ -34,6 +35,8 @@ struct RemoteState {
     float    voltage      = 0.0f;
     uint16_t distance     = 0;
     uint32_t last_seen_ms = 0;
+    bool     thr_valid    = false;  // false: alte Sender-Firmware ohne Schwellwerte
+    SenderThresholds thr;
 };
 
 class WebPortal {
@@ -48,7 +51,14 @@ public:
     void handle();
 
     // Aktualisiert den angezeigten Zustand des Sendemoduls
-    void updateRemote(uint8_t mail, uint8_t batt, float voltage, uint16_t distance);
+    // thr = nullptr, wenn das SYNC keine Schwellwerte enthielt
+    void updateRemote(uint8_t mail, uint8_t batt, float voltage, uint16_t distance,
+                      const SenderThresholds* thr);
+
+    // Neue Sender-Schwellwerte: im Portal gesetzt (im NVS gesichert),
+    // vom LoRa-Handler zugestellt und nach Bestaetigung per SYNC geloescht
+    bool thresholdsPending(SenderThresholds& want) const;
+    void clearThresholdsPending();
 
     // Reset-Kommando: vom Portal gesetzt, vom LoRa-Handler abgeholt
     bool resetPending() const { return reset_pending_; }
@@ -81,6 +91,7 @@ private:
     void handleApiDays();
     void handleApiMailLog();
     void handleApiTestMail();
+    void handleApiThresholds();
     void handleOtaUpload();
     void handleOtaFinish();
     void scanFirmwareId(const uint8_t* data, size_t len);
@@ -97,6 +108,8 @@ private:
     const WeatherClient* weather_ = nullptr;
     ClimateLog      climate_log_;
     bool            test_pending_ = false;
+    bool            thr_pending_  = false;
+    SenderThresholds thr_want_;
 
     // Zustand eines laufenden Firmware-Uploads
     bool            ota_active_   = false;

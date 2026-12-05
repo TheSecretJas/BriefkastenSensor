@@ -18,6 +18,10 @@ hinterlegten Empfänger versendet. Steigt die Distanz wieder über 75 mm
 (Kasten geleert), setzt sich der Zustand automatisch zurück (Hysterese,
 verhindert Mehrfachmeldungen). Analog überwacht der Sender seine
 Akkuspannung (Warnung unter 3.45 V, Rücksetzen über 3.60 V).
+Alle vier Schwellwerte (Standard 58/60 mm und 3.45/3.60 V) lassen sich
+im Portal unter System → Sender-Schwellwerte ändern. Das Gateway überträgt
+sie beim nächsten Kontakt per Funk, der Sender speichert sie im NVS und
+bestätigt sie im SYNC. Neu flashen ist dafür nicht nötig.
 
 Zusätzlich sendet der Sender bei jedem Aufwachen ein SYNC-Paket mit
 Flags, Akkuspannung und Distanz. Das Gateway zeigt diese Werte zusammen

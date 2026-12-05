@@ -394,11 +394,23 @@ static void handlePacket() {
 
     if (decoded.startsWith("SYNC ")) {
         // Zustandsmeldung des Senders: Portal aktualisieren, keine E-Mail
+        // Format: "SYNC mail,batt,volt,dist[,full,empty,low_mv,high_mv]",
+        // die Schwellwerte fehlen bei alter Sender-Firmware
         unsigned mail = 0, batt = 0, dist = 0;
+        unsigned tf = 0, te = 0, tl = 0, th = 0;
         float volt = 0;
-        if (sscanf(decoded.c_str() + 5, "%u,%u,%f,%u",
-                   &mail, &batt, &volt, &dist) == 4) {
-            portal.updateRemote((uint8_t)mail, (uint8_t)batt, volt, (uint16_t)dist);
+        int n = sscanf(decoded.c_str() + 5, "%u,%u,%f,%u,%u,%u,%u,%u",
+                       &mail, &batt, &volt, &dist, &tf, &te, &tl, &th);
+        if (n >= 4) {
+            SenderThresholds cur;
+            bool has_thr = false;
+            if (n == 8) {
+                char buf[32];
+                snprintf(buf, sizeof(buf), "%u,%u,%u,%u", tf, te, tl, th);
+                has_thr = cur.parse(buf);
+            }
+            portal.updateRemote((uint8_t)mail, (uint8_t)batt, volt, (uint16_t)dist,
+                                has_thr ? &cur : nullptr);
             Serial.print("Sync empfangen: ");
             Serial.println(decoded);
 
@@ -418,10 +430,24 @@ static void handlePacket() {
                 setBattNotified(false);
             }
 
-            // Vorgemerktes Reset-Kommando im Empfangsfenster zustellen
+            // Vorgemerkte Kommandos im Empfangsfenster zustellen, eines
+            // pro SYNC. Der Sender bestaetigt jedes mit einem neuen SYNC
+            // und lauscht dann erneut, so folgen Reset und Schwellwerte
+            // im selben Zyklus aufeinander.
+            SenderThresholds want;
             if (portal.resetPending()) {
                 transmitDownlink("CMD RESET FLAGS", "CMD Sent");
                 portal.clearResetPending();
+            } else if (has_thr && portal.thresholdsPending(want)) {
+                if (want == cur) {
+                    // Bestaetigung: der Sender meldet die neuen Werte
+                    portal.clearThresholdsPending();
+                    logUi("Schwellwerte vom Sender uebernommen: " + cur.toString(), "Config OK");
+                } else {
+                    // Erst nach Bestaetigung loeschen, sonst naechster Zyklus erneut
+                    String cmd = "CMD SET " + want.toString();
+                    transmitDownlink(cmd.c_str(), "CMD Sent");
+                }
             }
         } else {
             Serial.println("Fehler: Sync-Paket nicht lesbar");

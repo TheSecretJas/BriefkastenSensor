@@ -16,6 +16,14 @@
 // erfolgreicher Quittung wird das zugehoerige Flag im RTC-RAM gesetzt,
 // andernfalls wiederholt der naechste Weckzyklus die Meldung. SYNC-
 // Pakete bleiben bewusst unquittiert, da sie jeden Zyklus erneuert werden.
+//
+// Fernkonfiguration: Distanz- und Akkuschwellen liegen im NVS und
+// koennen vom Gateway per "CMD SET full,empty,low_mv,high_mv" im
+// Empfangsfenster nach dem SYNC geaendert werden. Der Sender meldet
+// seine aktuellen Werte in jedem SYNC (Felder 5 bis 8), damit das
+// Gateway die Uebernahme erkennt. Nach einem Kommando sendet der
+// Sender erneut ein SYNC und lauscht nochmals, so passen Flag-Reset
+// und neue Schwellen in denselben Zyklus.
 
 #include <Arduino.h>
 #include <Wire.h>
@@ -24,9 +32,11 @@
 #include <VL53L0X.h>
 #include "esp_sleep.h"
 #include "esp_random.h"
+#include <Preferences.h>
 
 #include "../common/nvs_config.h"
 #include "../common/aes_crypto.h"
+#include "../common/thresholds.h"
 
 // ------------------------------------------------------------
 // Pinbelegung (identisch zur MicroPython-Version)
@@ -47,18 +57,19 @@ static const int PIN_LORA_RST  = 12;
 static const int PIN_LORA_BUSY = 13;
 
 // ------------------------------------------------------------
-// Schwellwerte und Zeiten (identisch zur MicroPython-Version)
+// Zeiten. Die Schwellwerte (Standard 58/60 mm, 3.45/3.60 V) stehen
+// in thresholds.h und sind per Funk aenderbar.
 // ------------------------------------------------------------
-static const uint16_t DIST_THRESH_FULL  = 58;   // mm, Brief erkannt
-static const uint16_t DIST_THRESH_EMPTY = 60;   // mm, Kasten geleert
-static const float    BATT_THRESH_LOW   = 3.45; // V, Warnung ausloesen
-static const float    BATT_THRESH_HIGH  = 3.60; // V, Warnung zuruecksetzen
 static const uint64_t SLEEP_US          = 7200ULL * 1000000ULL; // 2 Stunden
 static const uint32_t RX_WINDOW_MS      = 2000; // Empfangsfenster nach SYNC
 
 // Handshake-Parameter fuer Ereignismeldungen
 static const uint32_t ACK_WAIT_MS = 2000;  // Wartezeit auf Quittung je Versuch
 static const int      ACK_RETRIES = 3;     // Sendeversuche je Ereignis
+static const int      MAX_COMMANDS = 3;    // Kommandos je Weckzyklus
+
+// Aktuelle Schwellwerte, beim Start aus dem NVS geladen
+static SenderThresholds thr;
 
 // Zustaende ueberleben den Deep Sleep im RTC-RAM.
 // Ersetzt rtc.memory() aus MicroPython, ein Power-Cycle setzt beide
@@ -79,6 +90,31 @@ volatile bool rx_flag = false;
 
 void IRAM_ATTR onLoraReceive() {
     rx_flag = true;
+}
+
+// ------------------------------------------------------------
+// Schwellwerte aus dem NVS laden bzw. dort sichern (Namespace
+// "snd_thr"). Fehlen sie oder sind sie ungueltig, gelten die Standards.
+// ------------------------------------------------------------
+static void loadThresholds() {
+    Preferences p;
+    if (p.begin("snd_thr", true)) {
+        String raw = p.getString("thr", "");
+        p.end();
+        if (raw.length() > 0 && !thr.parse(raw.c_str())) {
+            Serial.println("Warnung: gespeicherte Schwellwerte ungueltig, nutze Standard");
+        }
+    }
+    Serial.print("Schwellwerte: ");
+    Serial.println(thr.toString());
+}
+
+static bool saveThresholds() {
+    Preferences p;
+    if (!p.begin("snd_thr", false)) return false;
+    bool ok = p.putString("thr", thr.toString()) > 0;
+    p.end();
+    return ok;
 }
 
 // ------------------------------------------------------------
@@ -187,9 +223,12 @@ static bool sendWithAck(const char* event_text) {
 // die Distanz bekannt (loest dort keine E-Mail aus)
 // ------------------------------------------------------------
 static void sendSync(float voltage, uint16_t distance) {
-    char msg[48];
-    snprintf(msg, sizeof(msg), "SYNC %u,%u,%.2f,%u",
-             (unsigned)mail_state, (unsigned)batt_state, voltage, (unsigned)distance);
+    // Felder 1 bis 4 wie bisher (alte Gateways lesen nur diese),
+    // danach die aktuellen Schwellwerte
+    char msg[64];
+    snprintf(msg, sizeof(msg), "SYNC %u,%u,%.2f,%u,%s",
+             (unsigned)mail_state, (unsigned)batt_state, voltage, (unsigned)distance,
+             thr.toString().c_str());
     Serial.print("Sende Sync: ");
     Serial.println(msg);
     sendEncrypted(msg);
@@ -198,7 +237,7 @@ static void sendSync(float voltage, uint16_t distance) {
 // ------------------------------------------------------------
 // Empfangsfenster nach dem SYNC: das Gateway kann jetzt ein
 // vorgemerktes Kommando zustellen (Class-A-artiger Downlink).
-// Rueckgabe: true wenn ein Flag-Reset ausgefuehrt wurde.
+// Rueckgabe: true wenn ein Kommando ausgefuehrt wurde.
 // ------------------------------------------------------------
 static bool listenForCommand() {
     String decoded;
@@ -211,6 +250,22 @@ static bool listenForCommand() {
         mail_state = 0;
         batt_state = 0;
         return true;
+    }
+    if (decoded.startsWith("CMD SET ")) {
+        SenderThresholds t;
+        if (!t.parse(decoded.c_str() + 8)) {
+            Serial.println("Fehler: ungueltige Schwellwerte verworfen");
+            return false;
+        }
+        if (t != thr) {
+            thr = t;
+            Serial.print("Kommando empfangen: neue Schwellwerte ");
+            Serial.println(thr.toString());
+            if (!saveThresholds()) {
+                Serial.println("Fehler: Schwellwerte nicht gespeichert, gelten bis Stromausfall");
+            }
+        }
+        return true;  // auch bei gleichen Werten bestaetigen
     }
     Serial.println("Unbekanntes Kommando verworfen");
     return false;
@@ -269,6 +324,7 @@ void setup() {
         enterDeepSleep();
     }
     crypto.setKey(key);
+    loadThresholds();
 
     // I2C-Bus mit internen Pull-ups und ToF-Sensor initialisieren
     Wire1.begin(PIN_I2C_SDA, PIN_I2C_SCL);
@@ -298,12 +354,14 @@ void setup() {
     Serial.print(voltage, 2);
     Serial.println(" V");
 
-    if (batt_state == 0 && voltage < BATT_THRESH_LOW) {
+    float batt_low  = thr.low_mv / 1000.0f;
+    float batt_high = thr.high_mv / 1000.0f;
+    if (batt_state == 0 && voltage < batt_low) {
         Serial.println("Alarm: Spannung kritisch niedrig, starte Uebertragung");
         if (sendWithAck("STATUS BATTERY LOW")) {
             batt_state = 1;
         }
-    } else if (batt_state == 1 && voltage > BATT_THRESH_HIGH) {
+    } else if (batt_state == 1 && voltage > batt_high) {
         Serial.println("Info: Spannung erholt, setze Zustand zurueck");
         batt_state = 0;
     }
@@ -320,12 +378,12 @@ void setup() {
             Serial.print(distance);
             Serial.println(" mm");
 
-            if (mail_state == 0 && distance < DIST_THRESH_FULL) {
+            if (mail_state == 0 && distance < thr.full_mm) {
                 Serial.println("Alarm: Distanzschwelle unterschritten, starte Uebertragung");
                 if (sendWithAck("STATUS NEW MAIL")) {
                     mail_state = 1;
                 }
-            } else if (mail_state == 1 && distance > DIST_THRESH_EMPTY) {
+            } else if (mail_state == 1 && distance > thr.empty_mm) {
                 Serial.println("Info: Distanz wiederhergestellt, setze Zustand zurueck");
                 mail_state = 0;
             }
@@ -338,9 +396,10 @@ void setup() {
     // Bewusst ohne Handshake: SYNC wird jeden Zyklus erneuert.
     sendSync(voltage, distance);
 
-    // 4. Kurzes Empfangsfenster fuer ein vorgemerktes Reset-Kommando
-    if (listenForCommand()) {
-        // Reset bestaetigen, damit das Portal den neuen Zustand anzeigt
+    // 4. Kurzes Empfangsfenster fuer vorgemerkte Kommandos. Jedes
+    // ausgefuehrte Kommando wird mit einem SYNC bestaetigt, das zugleich
+    // ein weiteres Empfangsfenster oeffnet (z. B. Reset plus Schwellen).
+    for (int i = 0; i < MAX_COMMANDS && listenForCommand(); i++) {
         sendSync(voltage, distance);
     }
 

@@ -12,6 +12,7 @@
 #include <time.h>
 #include <Update.h>
 #include "esp_task_wdt.h"
+#include <Preferences.h>
 
 static const char* MDNS_HOSTNAME = "briefkastensensor";
 
@@ -171,6 +172,28 @@ static const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
 </div>
 
 <div class="card">
+ <h2>Sender-Schwellwerte</h2>
+ <div class="row"><span>Aktiv im Sender</span><span class="val" id="thrCur">-</span></div>
+ <div class="row"><span>Aktuelle Distanz</span><span class="val" id="thrDist">-</span></div>
+ <form onsubmit="saveThr(event)">
+  <div class="pair">
+   <div><label>Post erkannt unter (mm)</label><input id="thrFull" type="number" min="10" max="1999" step="1"></div>
+   <div><label>Kasten leer &uuml;ber (mm)</label><input id="thrEmpty" type="number" min="11" max="2000" step="1"></div>
+  </div>
+  <div class="pair">
+   <div><label>Akkuwarnung unter (V)</label><input id="thrLow" type="number" min="3" max="4.19" step="0.01"></div>
+   <div><label>Warnung aus &uuml;ber (V)</label><input id="thrHigh" type="number" min="3.01" max="4.2" step="0.01"></div>
+  </div>
+  <button type="submit" id="btnThr">An Sender &uuml;bertragen</button>
+ </form>
+ <p class="hint" id="thrHint"></p>
+ <p class="note">Die Werte werden beim n&auml;chsten Kontakt des Senders
+ &uuml;bertragen (sp&auml;testens nach zwei Stunden) und gelten ab dem
+ darauffolgenden Zyklus. Der Abstand zwischen beiden Werten verhindert
+ Mehrfachmeldungen. Der Sender speichert sie dauerhaft.</p>
+</div>
+
+<div class="card">
  <h2>Firmware-Update</h2>
  <input type="file" id="fwFile" accept=".bin">
  <button id="btnOta" onclick="doOta()">Firmware hochladen</button>
@@ -259,10 +282,38 @@ async function poll(){
   $('fw').textContent=d.fw;
   $('pwHint').textContent=d.pw_set?"":
    "Noch kein Portal-Passwort gesetzt: Konfiguration und Firmware sind f\u00FCr alle im WLAN \u00E4nderbar.";
+  showThr(d);
   const b=$('btnReset');
   b.disabled=d.reset_pending;
   b.textContent=d.reset_pending?"Reset wartet auf Sender...":"Sender-Flags zur\u00FCcksetzen";
  }catch(e){}
+}
+let thrFilled=false;
+function thrText(t){return t?t[0]+" / "+t[1]+" mm, "+(t[2]/1000).toFixed(2)+" / "+(t[3]/1000).toFixed(2)+" V":"-";}
+function showThr(d){
+ $('thrCur').textContent=!d.valid?"-":(d.thr?thrText(d.thr):"nicht unterst\u00FCtzt");
+ $('thrDist').textContent=d.valid?d.distance+" mm":"-";
+ let h="";
+ if(d.valid&&!d.thr)h="Die Sender-Firmware kennt keine Fernkonfiguration. Sender einmal per USB mit der aktuellen Firmware flashen.";
+ else if(d.thr_want)h="Wartet auf Sender: "+thrText(d.thr_want);
+ $('thrHint').textContent=h;
+ const t=d.thr_want||d.thr;
+ if(!thrFilled&&t){
+  $('thrFull').value=t[0];$('thrEmpty').value=t[1];
+  $('thrLow').value=(t[2]/1000).toFixed(2);$('thrHigh').value=(t[3]/1000).toFixed(2);
+  thrFilled=true;
+ }
+}
+async function saveThr(ev){
+ ev.preventDefault();
+ const f=+$('thrFull').value,e=+$('thrEmpty').value;
+ const l=Math.round(+$('thrLow').value*1000),h=Math.round(+$('thrHigh').value*1000);
+ if(!(f>=10&&e>f&&e<=2000)){alert("Distanz: 10 mm \u2264 Post erkannt < Kasten leer \u2264 2000 mm");return;}
+ if(!(l>=3000&&h>l&&h<=4200)){alert("Akku: 3.00 V \u2264 Warnung < Warnung aus \u2264 4.20 V");return;}
+ if(!await ensureAuth())return;
+ const r=await fetch('/api/thresholds',{method:'POST',body:new URLSearchParams({full:f,empty:e,low:l,high:h})});
+ alert(await r.text());
+ poll();
 }
 async function doReset(){await fetch('/api/reset',{method:'POST'});poll();}
 
@@ -515,6 +566,7 @@ bool WebPortal::begin(NvsConfig* cfg, const String& password) {
     server_.on("/api/days", HTTP_GET, [this]() { handleApiDays(); });
     server_.on("/api/maillog", HTTP_GET, [this]() { handleApiMailLog(); });
     server_.on("/api/testmail", HTTP_POST, [this]() { handleApiTestMail(); });
+    server_.on("/api/thresholds", HTTP_POST, [this]() { handleApiThresholds(); });
     server_.on("/api/auth", HTTP_GET, [this]() {
         if (!requireAuth()) return;
         server_.send(200, "text/plain", "ok");
@@ -526,6 +578,18 @@ bool WebPortal::begin(NvsConfig* cfg, const String& password) {
     server_.begin();
 
     climate_log_.begin();
+
+    // Vorgemerkte Sender-Schwellwerte ueberstehen einen Neustart
+    Preferences p;
+    if (p.begin("gw_state", true)) {
+        String raw = p.getString("thr_want", "");
+        p.end();
+        if (raw.length() > 0 && thr_want_.parse(raw.c_str())) {
+            thr_pending_ = true;
+            Serial.print("Schwellwerte warten auf Sender: ");
+            Serial.println(raw);
+        }
+    }
 
     // mDNS: Portal unter http://briefkastensensor.local/ erreichbar
     if (MDNS.begin(MDNS_HOSTNAME)) {
@@ -576,13 +640,60 @@ void WebPortal::sampleClimate() {
     climate_log_.add((uint32_t)now, temp, hum, out_ok, out);
 }
 
-void WebPortal::updateRemote(uint8_t mail, uint8_t batt, float voltage, uint16_t distance) {
+void WebPortal::updateRemote(uint8_t mail, uint8_t batt, float voltage, uint16_t distance,
+                             const SenderThresholds* thr) {
+    remote_.thr_valid    = thr != nullptr;
+    if (thr) remote_.thr = *thr;
     remote_.valid        = true;
     remote_.mail_flag    = mail;
     remote_.batt_flag    = batt;
     remote_.voltage      = voltage;
     remote_.distance     = distance;
     remote_.last_seen_ms = millis();
+}
+
+bool WebPortal::thresholdsPending(SenderThresholds& want) const {
+    if (thr_pending_) want = thr_want_;
+    return thr_pending_;
+}
+
+static void storeThresholdsWanted(const String& value) {
+    Preferences p;
+    if (p.begin("gw_state", false)) {
+        if (value.length() > 0) p.putString("thr_want", value);
+        else p.remove("thr_want");
+        p.end();
+    }
+}
+
+void WebPortal::clearThresholdsPending() {
+    thr_pending_ = false;
+    storeThresholdsWanted("");
+}
+
+// Neue Sender-Schwellwerte vormerken (Anmeldung wie Konfiguration)
+void WebPortal::handleApiThresholds() {
+    if (!requireAuth()) return;
+    String text = server_.arg("full") + "," + server_.arg("empty") + "," +
+                  server_.arg("low") + "," + server_.arg("high");
+    SenderThresholds t;
+    if (!t.parse(text.c_str())) {
+        server_.send(400, "text/plain", "Ungueltige Schwellwerte: " + text);
+        return;
+    }
+    if (remote_.thr_valid && t == remote_.thr) {
+        // Entspricht dem Stand im Sender: nichts zu uebertragen
+        clearThresholdsPending();
+        server_.send(200, "text/plain", "Der Sender nutzt diese Werte bereits.");
+        return;
+    }
+    thr_want_ = t;
+    thr_pending_ = true;
+    storeThresholdsWanted(t.toString());
+    Serial.print("Portal: Schwellwerte vorgemerkt ");
+    Serial.println(t.toString());
+    server_.send(200, "text/plain",
+                 "Vorgemerkt. Die Werte werden beim naechsten Kontakt des Senders uebertragen.");
 }
 
 // ------------------------------------------------------------
@@ -624,6 +735,8 @@ void WebPortal::handleApiStatus() {
     json += ",\"distance\":" + String(remote_.distance);
     json += ",\"last_seen_s\":" + String(seen_s);
     json += ",\"reset_pending\":" + String(reset_pending_ ? "true" : "false");
+    json += ",\"thr\":" + (remote_.thr_valid ? String("[") + remote_.thr.toString() + "]" : String("null"));
+    json += ",\"thr_want\":" + (thr_pending_ ? String("[") + thr_want_.toString() + "]" : String("null"));
     json += ",\"climate_ok\":" + String(climate_ok ? "true" : "false");
     json += ",\"temp\":" + String(temp, 1);
     json += ",\"hum\":" + String(hum, 1);
