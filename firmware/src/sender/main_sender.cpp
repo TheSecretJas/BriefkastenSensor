@@ -10,15 +10,25 @@
 // bei Ereignis verschluesselte LoRa-Nachricht senden, Zustaende im
 // RTC-RAM sichern und fuer zwei Stunden in den Deep Sleep wechseln.
 //
-// Handshake: Ereignismeldungen (STATUS ...) tragen eine zufaellige
-// Nonce und werden vom Gateway mit "ACK #NONCE" quittiert. Bleibt die
+// Funksicherheit: Alle Pakete sind mit AES-128-GCM verschluesselt und
+// authentisiert (siehe aes_crypto.h). Jedes gesendete Paket traegt einen
+// streng steigenden Zaehler, das Gateway verwirft Pakete mit bereits
+// gesehenem Zaehler (Wiederholschutz). Der Zaehler laeuft im RTC-RAM und
+// wird im NVS blockweise vorausreserviert, sodass er auch nach einem
+// Stromausfall nie zurueckspringt. Kommandos des Gateways muessen den
+// Zaehler des zuletzt gesendeten SYNC enthalten ("CMD #ZAEHLER ..."),
+// ein mitgeschnittenes Kommando ist damit im naechsten Zyklus wertlos.
+//
+// Handshake: Ereignismeldungen (STATUS ...) tragen eine Ereignis-ID
+// (Zaehler des ersten Sendeversuchs) und werden vom Gateway mit
+// "ACK #ID" quittiert. Bleibt die
 // Quittung aus, wird bis zu ACK_RETRIES mal wiederholt. Erst nach
 // erfolgreicher Quittung wird das zugehoerige Flag im RTC-RAM gesetzt,
 // andernfalls wiederholt der naechste Weckzyklus die Meldung. SYNC-
 // Pakete bleiben bewusst unquittiert, da sie jeden Zyklus erneuert werden.
 //
 // Fernkonfiguration: Distanz- und Akkuschwellen liegen im NVS und
-// koennen vom Gateway per "CMD SET full,empty,low_mv,high_mv" im
+// koennen vom Gateway per "CMD #ZAEHLER SET full,empty,low_mv,high_mv" im
 // Empfangsfenster nach dem SYNC geaendert werden. Der Sender meldet
 // seine aktuellen Werte in jedem SYNC (Felder 5 bis 8), damit das
 // Gateway die Uebernahme erkennt. Nach einem Kommando sendet der
@@ -31,7 +41,6 @@
 #include <RadioLib.h>
 #include <VL53L0X.h>
 #include "esp_sleep.h"
-#include "esp_random.h"
 #include <Preferences.h>
 
 #include "../common/nvs_config.h"
@@ -77,6 +86,18 @@ static SenderThresholds thr;
 RTC_DATA_ATTR uint8_t mail_state = 0;
 RTC_DATA_ATTR uint8_t batt_state = 0;
 
+// Paketzaehler: laeuft im RTC-RAM durch den Deep Sleep. Nach einem
+// Kaltstart (Magic fehlt) wird beim reservierten Grenzwert aus dem NVS
+// fortgesetzt. Invariante: jeder je benutzte Zaehler < NVS-Grenzwert.
+static const uint32_t CTR_MAGIC   = 0xC0DE0002;
+static const uint32_t CTR_RESERVE = 256;  // ca. 25 Zyklen pro NVS-Schreibvorgang
+RTC_DATA_ATTR uint32_t ctr_magic = 0;
+RTC_DATA_ATTR uint32_t ctr_value = 0;
+RTC_DATA_ATTR uint32_t ctr_limit = 0;
+
+// Zaehler des zuletzt gesendeten SYNC, Kommandos muessen ihn enthalten
+static uint32_t last_sync_ctr = 0;
+
 // LoRa-Funkmodul an eigenem SPI-Bus
 SPIClass  spi_lora(HSPI);
 SX1262    radio = new Module(PIN_LORA_CS, PIN_LORA_DIO1, PIN_LORA_RST,
@@ -118,6 +139,45 @@ static bool saveThresholds() {
 }
 
 // ------------------------------------------------------------
+// Naechsten Paketzaehler liefern, bei Bedarf neuen Block im NVS
+// reservieren (vor der Verwendung, damit ein Stromausfall direkt danach
+// keinen Zaehler doppelt vergibt).
+// Rueckgabe 0: Reservierung fehlgeschlagen, nicht senden.
+// ------------------------------------------------------------
+static uint32_t nextCounter() {
+    if (ctr_magic != CTR_MAGIC) {
+        Preferences p;
+        uint32_t stored = 0;
+        if (p.begin("snd_ctr", true)) {
+            stored = p.getUInt("limit", 0);
+            p.end();
+        }
+        ctr_value = stored;
+        ctr_limit = stored;
+        ctr_magic = CTR_MAGIC;
+        Serial.print("Paketzaehler nach Kaltstart: ");
+        Serial.println(ctr_value);
+    }
+    uint32_t next = ctr_value + 1;
+    if (next >= ctr_limit) {
+        uint32_t new_limit = next + CTR_RESERVE;
+        Preferences p;
+        bool ok = p.begin("snd_ctr", false);
+        if (ok) {
+            ok = p.putUInt("limit", new_limit) == sizeof(uint32_t);
+            p.end();
+        }
+        if (!ok) {
+            Serial.println("Fehler: Zaehlerreservierung im NVS fehlgeschlagen");
+            return 0;
+        }
+        ctr_limit = new_limit;
+    }
+    ctr_value = next;
+    return next;
+}
+
+// ------------------------------------------------------------
 // Akkuspannung messen: Spannungsteiler aktivieren, wandeln,
 // wieder deaktivieren um Ruhestrom zu vermeiden
 // ------------------------------------------------------------
@@ -133,9 +193,10 @@ static float readBatteryVoltage() {
 // ------------------------------------------------------------
 // Verschluesselte Statusnachricht senden
 // ------------------------------------------------------------
-static void sendEncrypted(const char* text) {
-    uint8_t packet[80];
-    size_t len = crypto.encrypt(String(text), packet, sizeof(packet));
+static void sendSealed(uint32_t counter, const char* text) {
+    uint8_t packet[128];
+    size_t len = crypto.seal(AesCrypto::DIR_SENDER, counter, String(text),
+                             packet, sizeof(packet));
     if (len == 0) return;
 
     int state = radio.transmit(packet, len);
@@ -165,16 +226,19 @@ static bool receiveDecrypted(uint32_t timeout_ms, String& decoded) {
     while (millis() - start < timeout_ms) {
         if (rx_flag) {
             rx_flag = false;
-            uint8_t payload[80];
+            uint8_t payload[128];
             size_t len = radio.getPacketLength();
             if (len > sizeof(payload)) len = sizeof(payload);
-            if (radio.readData(payload, len) == RADIOLIB_ERR_NONE && len > 0) {
-                decoded = crypto.decrypt(payload, len);
-                if (decoded.length() > 0) {
-                    got_packet = true;
-                    break;
-                }
+            uint8_t dir = 0;
+            uint32_t ctr = 0;
+            // Nur authentische Pakete des Gateways annehmen
+            if (radio.readData(payload, len) == RADIOLIB_ERR_NONE && len > 0 &&
+                crypto.open(payload, len, dir, ctr, decoded) &&
+                dir == AesCrypto::DIR_GATEWAY) {
+                got_packet = true;
+                break;
             }
+            decoded = "";
             // Unlesbares Paket verwerfen und weiter lauschen
             radio.startReceive();
         }
@@ -188,24 +252,29 @@ static bool receiveDecrypted(uint32_t timeout_ms, String& decoded) {
 
 // ------------------------------------------------------------
 // Ereignismeldung mit Handshake senden: Nachricht traegt eine
-// zufaellige Nonce, das Gateway antwortet mit "ACK #NONCE".
+// Ereignis-ID (Zaehler des ersten Versuchs, damit eindeutig), das
+// Gateway antwortet mit "ACK #ID". Jeder Versuch ist ein eigenes Paket
+// mit neuem Zaehler, die ID bleibt fuer die Duplikaterkennung gleich.
 // Rueckgabe: true wenn das Gateway den Empfang quittiert hat.
 // ------------------------------------------------------------
 static bool sendWithAck(const char* event_text) {
-    uint32_t nonce = esp_random();
-    if (nonce == 0) nonce = 1;  // 0 ist fuer Altformat reserviert
-
+    uint32_t event_id = 0;
     char msg[48];
-    snprintf(msg, sizeof(msg), "%s #%08lX", event_text, (unsigned long)nonce);
     char expected[16];
-    snprintf(expected, sizeof(expected), "ACK #%08lX", (unsigned long)nonce);
 
     for (int attempt = 1; attempt <= ACK_RETRIES; attempt++) {
+        uint32_t ctr = nextCounter();
+        if (ctr == 0) return false;
+        if (event_id == 0) {
+            event_id = ctr;
+            snprintf(msg, sizeof(msg), "%s #%08lX", event_text, (unsigned long)event_id);
+            snprintf(expected, sizeof(expected), "ACK #%08lX", (unsigned long)event_id);
+        }
         Serial.print("Sende Ereignis (Versuch ");
         Serial.print(attempt);
         Serial.print("): ");
         Serial.println(msg);
-        sendEncrypted(msg);
+        sendSealed(ctr, msg);
 
         String reply;
         if (receiveDecrypted(ACK_WAIT_MS, reply) && reply == String(expected)) {
@@ -229,9 +298,12 @@ static void sendSync(float voltage, uint16_t distance) {
     snprintf(msg, sizeof(msg), "SYNC %u,%u,%.2f,%u,%s",
              (unsigned)mail_state, (unsigned)batt_state, voltage, (unsigned)distance,
              thr.toString().c_str());
+    uint32_t ctr = nextCounter();
+    if (ctr == 0) return;
+    last_sync_ctr = ctr;
     Serial.print("Sende Sync: ");
     Serial.println(msg);
-    sendEncrypted(msg);
+    sendSealed(ctr, msg);
 }
 
 // ------------------------------------------------------------
@@ -241,9 +313,19 @@ static void sendSync(float voltage, uint16_t distance) {
 // ------------------------------------------------------------
 static bool listenForCommand() {
     String decoded;
-    if (!receiveDecrypted(RX_WINDOW_MS, decoded)) {
+    if (last_sync_ctr == 0 || !receiveDecrypted(RX_WINDOW_MS, decoded)) {
         return false;
     }
+
+    // Kommandos gelten nur fuer das gerade gesendete SYNC
+    char prefix[16];
+    snprintf(prefix, sizeof(prefix), "CMD #%08lX ", (unsigned long)last_sync_ctr);
+    if (!decoded.startsWith(prefix)) {
+        Serial.println("Kommando ohne gueltige Challenge verworfen");
+        return false;
+    }
+    decoded = String("CMD ") + decoded.substring(strlen(prefix));
+    last_sync_ctr = 0;  // jede Challenge nur einmal
 
     if (decoded == "CMD RESET FLAGS") {
         Serial.println("Kommando empfangen: Flags werden zurueckgesetzt");

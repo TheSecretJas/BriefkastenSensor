@@ -26,6 +26,7 @@
 #include "smtp_client.h"
 #include "climate_log.h"
 #include "weather_client.h"
+#include "link_guard.h"
 
 // Zuletzt bekannter Zustand des Sendemoduls
 struct RemoteState {
@@ -72,6 +73,9 @@ public:
     // Zugriff auf das Versandprotokoll des SMTP-Clients
     void attachMailer(const SmtpClient* mailer) { mailer_ = mailer; }
 
+    // Stand des Funkschutzes (Anzeige und "Sender neu anlernen")
+    void attachLinkGuard(LinkGuard* guard) { link_ = guard; }
+
     // Testmail an die Empfaengerliste: vom Portal angefordert, von der
     // Hauptschleife ausgefuehrt, damit der blockierende Versand nicht
     // im HTTP-Handler laeuft.
@@ -92,6 +96,7 @@ private:
     void handleApiMailLog();
     void handleApiTestMail();
     void handleApiThresholds();
+    void handleApiRelearn();
     void handleOtaUpload();
     void handleOtaFinish();
     void scanFirmwareId(const uint8_t* data, size_t len);
@@ -106,6 +111,7 @@ private:
     volatile bool   reset_pending_ = false;
     const SmtpClient* mailer_ = nullptr;
     const WeatherClient* weather_ = nullptr;
+    LinkGuard*      link_ = nullptr;
     ClimateLog      climate_log_;
     bool            test_pending_ = false;
     bool            thr_pending_  = false;

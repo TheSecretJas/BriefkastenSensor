@@ -69,8 +69,23 @@ Gateway: OLED per I2C an GPIO 17 (SDA) / 18 (SCL), Reset an 21. BME280
 
 868 MHz, Bandbreite 125 kHz, Spreading Factor 9, Coding Rate 4/8,
 Syncword 0x12 (privat), Sendeleistung -5 dBm, CRC aktiv. Alle Pakete sind
-AES-128-CBC-verschlüsselt (Paketformat: 16 Byte Zufalls-IV plus
-Ciphertext mit PKCS7-Padding).
+mit AES-128-GCM verschlüsselt und authentisiert. Paketformat:
+`[0x02][Nonce 12 Byte][Ciphertext][Tag 16 Byte]`, die Nonce enthält
+Richtung (`S`/`G`), 7 Zufallsbytes und einen 32-Bit-Zähler. Der
+GCM-Schlüssel wird per HMAC-SHA256 aus dem provisionierten AES-Schlüssel
+abgeleitet.
+
+Wiederholschutz: Jedes Senderpaket trägt einen streng steigenden Zähler
+(im Sender-NVS blockweise reserviert, übersteht Stromausfälle); das
+Gateway verwirft Pakete mit bereits gesehenem Zähler. Kommandos an den
+Sender enthalten den Zähler des SYNC, auf das sie antworten
+(`CMD #ZÄHLER RESET FLAGS`, `CMD #ZÄHLER SET ...`), und gelten nur
+einmal. Quittungen sind an die Ereignis-ID gebunden.
+
+Das frühere Format (AES-128-CBC ohne Integritätsschutz) nimmt das
+Gateway nur noch während des Umstiegs an: Sobald das erste gesicherte
+Paket eintrifft, ist es dauerhaft gesperrt. Deshalb immer zuerst das
+Gateway, dann den Sender aktualisieren.
 
 ## Mechanik: Sensorhalter (3D-Druck)
 
@@ -138,9 +153,10 @@ Pololu VL53L0X, mbedtls (AES, im ESP32-Framework enthalten).
 
 ## Sicherheit
 
-- Alle Funkpakete sind AES-128-CBC-verschlüsselt; der Schlüssel wird
-  ausschließlich per `.env`-Provisionierung gesetzt und ist bewusst
-  nicht über das Web-Portal änderbar.
+- Alle Funkpakete sind mit AES-128-GCM verschlüsselt und gegen
+  Veränderung und Wiederholung geschützt (siehe Funkparameter); der
+  Schlüssel wird ausschließlich per `.env`-Provisionierung gesetzt und
+  ist bewusst nicht über das Web-Portal änderbar.
 - Der SMTP-Versand prüft das Gmail-Zertifikat gegen die eingebetteten
   Google-Root-Zertifikate (GTS Root R1, R3, R4 und GlobalSign ECC
   Root CA R4, gültig bis 2036 bzw. 2038, siehe
@@ -150,10 +166,10 @@ Pololu VL53L0X, mbedtls (AES, im ESP32-Framework enthalten).
   erfordern HTTP Basic Auth (Benutzer `admin`), sobald ein
   Portal-Passwort gesetzt ist (`PORTAL_PASS` in der `.env` oder direkt
   im Portal). Gespeicherte Passwörter werden nie angezeigt.
-- Bekannte Einschränkung: das Funkprotokoll enthält keinen
-  Replay-Schutz. Ein mitgeschnittenes Paket könnte erneut gesendet
-  werden und löst schlimmstenfalls eine überflüssige E-Mail oder ein
-  Flag-Reset aus.
+- Wird der Sender neu provisioniert (Flash gelöscht), beginnt sein
+  Zähler wieder bei 1 und das Gateway verwirft seine Pakete als
+  Wiederholung. Dann im Portal unter System → Gateway „Sender neu
+  anlernen“ klicken (Anmeldung erforderlich).
 
 ## Inbetriebnahme
 

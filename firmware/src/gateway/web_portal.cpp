@@ -159,8 +159,8 @@ static const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
  <p class="hint" id="mlHint"></p>
  <button id="btnTest" onclick="doTest()">Testmail senden</button>
  <p class="note">Der Versand blockiert das Gateway f&uuml;r einige Sekunden.
- Eine in dieser Zeit eintreffende Meldung des Senders wird durch den
- Handshake im n&auml;chsten Zyklus wiederholt.</p>
+ Eine in dieser Zeit verlorene Meldung des Senders wird beim
+ n&auml;chsten Kontakt per Handshake bzw. SYNC nachgeholt.</p>
 </div>
 
 <div class="card">
@@ -169,6 +169,15 @@ static const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
  <div class="row"><span>Laufzeit seit Neustart</span><span class="val" id="uptime">-</span></div>
  <div class="row"><span>Wetterabfrage</span><span class="val" id="wx">-</span></div>
  <div class="row"><span>Firmware (Build)</span><span class="val" id="fw">-</span></div>
+ <div class="row"><span>Funkschutz</span><span class="val" id="lnk">-</span></div>
+ <div class="row"><span>Verworfene Funkpakete</span><span class="val" id="lnkDrop">-</span></div>
+ <p class="hint" id="lnkHint"></p>
+ <button id="btnRelearn" onclick="doRelearn()">Sender neu anlernen</button>
+ <p class="note">Funkpakete sind verschl&uuml;sselt und gegen Ver&auml;nderung
+ und Wiederholung gesch&uuml;tzt. &bdquo;Neu anlernen&ldquo; ist nur n&ouml;tig,
+ wenn der Sender neu provisioniert wurde oder vor&uuml;bergehend eine alte
+ Sender-Firmware laufen soll: Das Gateway akzeptiert dann den n&auml;chsten
+ Paketz&auml;hler und bis dahin auch wieder das ungesicherte Altformat.</p>
 </div>
 
 <div class="card">
@@ -283,6 +292,11 @@ async function poll(){
   $('pwHint').textContent=d.pw_set?"":
    "Noch kein Portal-Passwort gesetzt: Konfiguration und Firmware sind f\u00FCr alle im WLAN \u00E4nderbar.";
   showThr(d);
+  $('lnk').textContent=d.link_legacy?(d.link_learn?"anlernen aktiv":"Altformat erlaubt"):"aktiv (Z\u00E4hler "+d.link_ctr+")";
+  $('lnk').className="val "+(d.link_legacy?"warn":"ok");
+  $('lnkDrop').textContent="wiederholt: "+d.link_replay+", nicht authentisch: "+d.link_reject;
+  $('lnkHint').textContent=d.link_legacy&&!d.link_learn?
+   "Der Sender nutzt noch das ungesicherte Altformat. Nach dem Flashen der aktuellen Sender-Firmware wird es automatisch gesperrt.":"";
   const b=$('btnReset');
   b.disabled=d.reset_pending;
   b.textContent=d.reset_pending?"Reset wartet auf Sender...":"Sender-Flags zur\u00FCcksetzen";
@@ -312,6 +326,13 @@ async function saveThr(ev){
  if(!(l>=3000&&h>l&&h<=4200)){alert("Akku: 3.00 V \u2264 Warnung < Warnung aus \u2264 4.20 V");return;}
  if(!await ensureAuth())return;
  const r=await fetch('/api/thresholds',{method:'POST',body:new URLSearchParams({full:f,empty:e,low:l,high:h})});
+ alert(await r.text());
+ poll();
+}
+async function doRelearn(){
+ if(!confirm("Sender neu anlernen? Bis zum n\u00E4chsten Kontakt des Senders sind Wiederholschutz und Altformat-Sperre aufgehoben."))return;
+ if(!await ensureAuth())return;
+ const r=await fetch('/api/relearn',{method:'POST'});
  alert(await r.text());
  poll();
 }
@@ -567,6 +588,7 @@ bool WebPortal::begin(NvsConfig* cfg, const String& password) {
     server_.on("/api/maillog", HTTP_GET, [this]() { handleApiMailLog(); });
     server_.on("/api/testmail", HTTP_POST, [this]() { handleApiTestMail(); });
     server_.on("/api/thresholds", HTTP_POST, [this]() { handleApiThresholds(); });
+    server_.on("/api/relearn", HTTP_POST, [this]() { handleApiRelearn(); });
     server_.on("/api/auth", HTTP_GET, [this]() {
         if (!requireAuth()) return;
         server_.send(200, "text/plain", "ok");
@@ -671,6 +693,18 @@ void WebPortal::clearThresholdsPending() {
     storeThresholdsWanted("");
 }
 
+// Funkschutz zuruecksetzen (Anmeldung wie Konfiguration)
+void WebPortal::handleApiRelearn() {
+    if (!requireAuth()) return;
+    if (!link_) {
+        server_.send(500, "text/plain", "Funkschutz nicht verfuegbar");
+        return;
+    }
+    link_->relearn();
+    server_.send(200, "text/plain",
+                 "Neu anlernen aktiv. Das naechste Paket des Senders setzt den Zaehler.");
+}
+
 // Neue Sender-Schwellwerte vormerken (Anmeldung wie Konfiguration)
 void WebPortal::handleApiThresholds() {
     if (!requireAuth()) return;
@@ -745,6 +779,7 @@ void WebPortal::handleApiStatus() {
     json += ",\"fw_id\":\"" + String(FW_ID) + "\"";
     json += ",\"pw_set\":" + String(pass_.length() > 0 ? "true" : "false");
     json += ",\"uptime_s\":" + String(millis() / 1000UL);
+    if (link_) json += String(",") + link_->statusJson();
 
     // Aussentemperatur (Open-Meteo)
     float out = 0;

@@ -10,6 +10,14 @@
 // versendet E-Mail-Benachrichtigungen. Das OLED zeigt Raumklima
 // (BME280) und Systemstatus an. Ein Watchdog ueberwacht die Hauptschleife.
 //
+// Funksicherheit: Pakete sind mit AES-128-GCM verschluesselt und
+// authentisiert (aes_crypto.h). Pakete des Senders muessen einen
+// steigenden Zaehler tragen (LinkGuard, Wiederholschutz). Kommandos an
+// den Sender enthalten den Zaehler des SYNC, auf das sie antworten
+// ("CMD #ZAEHLER ..."). Das Altformat (AES-CBC) eines alten Senders wird
+// nur bis zum ersten gesicherten Paket angenommen und dann gesperrt.
+// Antworten gehen stets im Format des empfangenen Pakets zurueck.
+//
 // Handshake: Ereignismeldungen des Senders tragen eine Nonce im Format
 // "STATUS ... #NONCE" und werden unmittelbar mit "ACK #NONCE" quittiert.
 // Trifft dieselbe Nonce erneut ein (Quittung ging verloren), wird nur
@@ -48,6 +56,7 @@
 #include "smtp_client.h"
 #include "web_portal.h"
 #include "weather_client.h"
+#include "link_guard.h"
 
 // ------------------------------------------------------------
 // Pinbelegung (identisch zur MicroPython-Version)
@@ -94,6 +103,12 @@ AesCrypto        crypto;
 NvsConfig        cfg;
 WebPortal        portal;
 WeatherClient    weather;
+LinkGuard        link_guard;
+
+// Format des zuletzt empfangenen Pakets, Antworten gehen im selben Format
+bool     rx_legacy    = false;
+uint32_t rx_counter   = 0;   // Zaehler des zuletzt angenommenen Pakets
+uint32_t tx_counter   = 0;   // Zaehler fuer Gateway-Pakete (nur Nonce-Eindeutigkeit)
 
 SmtpClient*         mailer = nullptr;
 std::vector<String> recipients;
@@ -329,8 +344,11 @@ static void ensureNetwork() {
 // geoeffnet hat (nach Ereignis- oder SYNC-Paket).
 // ------------------------------------------------------------
 static void transmitDownlink(const char* text, const char* oled_label) {
-    uint8_t packet[80];
-    size_t len = crypto.encrypt(String(text), packet, sizeof(packet));
+    uint8_t packet[128];
+    size_t len = rx_legacy
+        ? crypto.encrypt(String(text), packet, sizeof(packet))
+        : crypto.seal(AesCrypto::DIR_GATEWAY, ++tx_counter, String(text),
+                      packet, sizeof(packet));
     if (len == 0) return;
 
     // Dem Sender kurz Zeit geben, von TX auf RX umzuschalten
@@ -373,7 +391,7 @@ static bool matchEvent(const String& decoded, const char* prefix, uint32_t& nonc
 // Einzelnes empfangenes Paket entschluesseln und verarbeiten
 // ------------------------------------------------------------
 static void handlePacket() {
-    uint8_t payload[80];
+    uint8_t payload[128];
     size_t len = radio.getPacketLength();
     if (len > sizeof(payload)) len = sizeof(payload);
     int state = radio.readData(payload, len);
@@ -387,8 +405,38 @@ static void handlePacket() {
         return;
     }
 
-    String decoded = crypto.decrypt(payload, len);
-    if (decoded.length() == 0) return;
+    // Gesichertes Format pruefen, Altformat nur waehrend des Uebergangs
+    String decoded;
+    uint8_t dir = 0;
+    uint32_t ctr = 0;
+    if (crypto.open(payload, len, dir, ctr, decoded)) {
+        if (dir != AesCrypto::DIR_SENDER) {
+            Serial.println("Paket mit falscher Richtung verworfen");
+            link_guard.countRejected();
+            return;
+        }
+        if (!link_guard.acceptCounter(ctr)) {
+            Serial.print("Wiederholtes Paket verworfen (Zaehler ");
+            Serial.print(ctr);
+            Serial.println(")");
+            return;
+        }
+        rx_legacy  = false;
+        rx_counter = ctr;
+    } else if (link_guard.legacyAllowed()) {
+        decoded = crypto.decrypt(payload, len);
+        if (decoded.length() == 0) {
+            link_guard.countRejected();
+            return;
+        }
+        link_guard.countLegacy();
+        rx_legacy  = true;
+        rx_counter = 0;
+    } else {
+        Serial.println("Paket verworfen: nicht authentisch");
+        link_guard.countRejected();
+        return;
+    }
 
     uint32_t nonce = 0;
 
@@ -435,17 +483,25 @@ static void handlePacket() {
             // und lauscht dann erneut, so folgen Reset und Schwellwerte
             // im selben Zyklus aufeinander.
             SenderThresholds want;
+            // Gesichertes Format: Challenge = Zaehler dieses SYNC
+            char cmd_prefix[16];
+            if (rx_legacy) {
+                strcpy(cmd_prefix, "CMD ");
+            } else {
+                snprintf(cmd_prefix, sizeof(cmd_prefix), "CMD #%08lX ", (unsigned long)rx_counter);
+            }
             if (portal.resetPending()) {
-                transmitDownlink("CMD RESET FLAGS", "CMD Sent");
+                String cmd = String(cmd_prefix) + "RESET FLAGS";
+                transmitDownlink(cmd.c_str(), "CMD Sent");
                 portal.clearResetPending();
-            } else if (has_thr && portal.thresholdsPending(want)) {
+            } else if (has_thr && !rx_legacy && portal.thresholdsPending(want)) {
                 if (want == cur) {
                     // Bestaetigung: der Sender meldet die neuen Werte
                     portal.clearThresholdsPending();
                     logUi("Schwellwerte vom Sender uebernommen: " + cur.toString(), "Config OK");
                 } else {
                     // Erst nach Bestaetigung loeschen, sonst naechster Zyklus erneut
-                    String cmd = "CMD SET " + want.toString();
+                    String cmd = String(cmd_prefix) + "SET " + want.toString();
                     transmitDownlink(cmd.c_str(), "CMD Sent");
                 }
             }
@@ -498,6 +554,8 @@ void setup() {
         ESP.restart();
     }
     loadNotifyState();
+    link_guard.begin();
+    tx_counter = esp_random();
     uint8_t key[AesCrypto::KEY_LEN];
     if (cfg.readBlob("aes_main", key, sizeof(key)) != AesCrypto::KEY_LEN) {
         Serial.println("Fehler: AES Schluessel ungueltig, Neustart in 10 s");
@@ -526,6 +584,7 @@ void setup() {
     portal.attachStatusText(&sys_status);
     portal.attachMailer(mailer);
     portal.attachWeather(&weather);
+    portal.attachLinkGuard(&link_guard);
 
     // Aussentemperatur per Open-Meteo, Standort aus der Konfiguration
     weather.begin(cfg.readString("geo_lat"), cfg.readString("geo_lon"));
