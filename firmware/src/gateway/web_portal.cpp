@@ -77,6 +77,8 @@ static const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
  label{font-size:.9em;color:#555}
  .note{font-size:.8em;color:#777}
  .chart{width:100%;height:auto;display:block;margin:2px 0 10px}
+ .log{width:100%;border-collapse:collapse;font-size:.85em;margin:8px 0 12px}
+ .log td,.log th{border-bottom:1px solid #eee;padding:4px 3px;text-align:left;vertical-align:top}
  .chart text{font-size:11px;fill:#777}
 </style>
 </head>
@@ -110,6 +112,19 @@ static const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
  <svg id="chH" class="chart" viewBox="0 0 500 170"></svg>
  <p class="note">Ein Messwert alle 5 Minuten. Der Verlauf &uuml;bersteht
  Neustarts des Gateways, nicht aber einen Stromausfall.</p>
+</div>
+
+<div class="card">
+ <h2 style="margin-top:0">E-Mail-Versand</h2>
+ <div class="row"><span>Letzter Versand</span><span class="val" id="mlState">-</span></div>
+ <div class="row"><span>Betreff</span><span id="mlSubj">-</span></div>
+ <div class="row"><span>Zeitpunkt</span><span id="mlTime">-</span></div>
+ <table class="log" id="mlTable"></table>
+ <label><input type="checkbox" id="testAll" style="width:auto;margin-right:6px">an alle Empf&auml;nger (sonst nur an das SMTP-Konto)</label><br>
+ <button id="btnTest" onclick="doTest()">Testmail senden</button>
+ <p class="note">Der Versand blockiert das Gateway f&uuml;r einige Sekunden.
+ Eine in dieser Zeit eintreffende Meldung des Senders wird durch den
+ Handshake im n&auml;chsten Zyklus wiederholt.</p>
 </div>
 
 <div class="card">
@@ -235,7 +250,44 @@ async function loadHistory(){
   document.getElementById('hRange').textContent=rangeText(h,"%");
  }catch(e){}
 }
-poll();loadConfig();loadHistory();setInterval(poll,5000);setInterval(loadHistory,60000);
+function esc(t){return String(t).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
+function fmtTs(ts,off){
+ if(!ts)return "ohne Uhrzeit";
+ return new Date(ts*1000+off).toLocaleString('de-DE');
+}
+async function loadMailLog(){
+ try{
+  const r=await fetch('/api/maillog');
+  const d=await r.json();
+  const off=d.now?Date.now()-d.now*1000:0;
+  const bt=document.getElementById('btnTest');
+  bt.disabled=d.test_pending;
+  bt.textContent=d.test_pending?"Testmail wird gesendet...":"Testmail senden";
+  const st=document.getElementById('mlState');
+  if(!d.valid){st.textContent="noch kein Versand";st.className="val";
+   document.getElementById('mlTable').innerHTML="";return;}
+  st.textContent=(d.ok?"erfolgreich":"FEHLGESCHLAGEN")+" ("+d.source+")";
+  st.className="val "+(d.ok?"ok":"err");
+  document.getElementById('mlSubj').textContent=d.subject+" an "+d.recipients+" Empf.";
+  document.getElementById('mlTime').textContent=fmtTs(d.ts,off);
+  let h='<tr><th>#</th><th>Uhrzeit</th><th>Dauer</th><th>Ergebnis</th></tr>';
+  for(const a of d.attempts){
+   h+='<tr><td>'+a.nr+'</td><td>'+(a.ts?new Date(a.ts*1000+off).toLocaleTimeString('de-DE'):'-')+
+      '</td><td>'+(a.dur_ms/1000).toFixed(1)+' s</td><td class="'+(a.ok?'ok':'err')+'">'+
+      (a.ok?'OK':esc(a.err))+'</td></tr>';
+  }
+  document.getElementById('mlTable').innerHTML=h;
+ }catch(e){}
+}
+async function doTest(){
+ const all=document.getElementById('testAll').checked;
+ if(all&&!confirm("Testmail wirklich an alle Empf\u00E4nger senden?"))return;
+ const r=await fetch('/api/testmail',{method:'POST',body:new URLSearchParams({all:all?1:0})});
+ if(!r.ok)alert(await r.text());
+ loadMailLog();
+}
+poll();loadConfig();loadHistory();loadMailLog();
+setInterval(poll,5000);setInterval(loadHistory,60000);setInterval(loadMailLog,5000);
 </script>
 </body>
 </html>)HTML";
@@ -269,6 +321,8 @@ bool WebPortal::begin(NvsConfig* cfg, const String& password) {
     server_.on("/api/config", HTTP_GET,  [this]() { handleApiConfig(); });
     server_.on("/api/config", HTTP_POST, [this]() { handleApiConfig(); });
     server_.on("/api/history", HTTP_GET, [this]() { handleApiHistory(); });
+    server_.on("/api/maillog", HTTP_GET, [this]() { handleApiMailLog(); });
+    server_.on("/api/testmail", HTTP_POST, [this]() { handleApiTestMail(); });
     server_.onNotFound([this]() { server_.send(404, "text/plain", "Nicht gefunden"); });
     server_.begin();
 
@@ -422,6 +476,61 @@ void WebPortal::handleApiHistory() {
     }
     json += "]}";
     server_.send(200, "application/json", json);
+}
+
+// ------------------------------------------------------------
+// Protokoll des letzten Versandzyklus als JSON
+// ------------------------------------------------------------
+void WebPortal::handleApiMailLog() {
+    if (!requireAuth()) return;
+
+    time_t now;
+    bool clock_ok = clockValid(now);
+
+    String json = "{\"now\":" + String(clock_ok ? (uint32_t)now : 0);
+    json += ",\"test_pending\":" + String(test_pending_ ? "true" : "false");
+
+    if (!mailer_ || !mailer_->lastLog().valid) {
+        json += ",\"valid\":false}";
+        server_.send(200, "application/json", json);
+        return;
+    }
+
+    const MailLog& log = mailer_->lastLog();
+    json += ",\"valid\":true";
+    json += ",\"ok\":" + String(log.ok ? "true" : "false");
+    json += ",\"ts\":" + String(log.ts);
+    json += ",\"recipients\":" + String(log.recipients);
+    json += ",\"subject\":\"" + jsonEscape(log.subject) + "\"";
+    json += ",\"source\":\"" + jsonEscape(log.source) + "\"";
+    json += ",\"attempts\":[";
+    for (size_t i = 0; i < log.attempts.size(); i++) {
+        const MailAttempt& a = log.attempts[i];
+        if (i > 0) json += ',';
+        json += "{\"nr\":" + String(a.nr);
+        json += ",\"ts\":" + String(a.ts);
+        json += ",\"dur_ms\":" + String(a.dur_ms);
+        json += ",\"ok\":" + String(a.ok ? "true" : "false");
+        json += ",\"err\":\"" + jsonEscape(a.err) + "\"}";
+    }
+    json += "]}";
+    server_.send(200, "application/json", json);
+}
+
+// ------------------------------------------------------------
+// Testmail anfordern. Der Versand selbst laeuft in der Hauptschleife.
+// ------------------------------------------------------------
+void WebPortal::handleApiTestMail() {
+    if (!requireAuth()) return;
+    if (test_pending_) {
+        server_.send(409, "text/plain", "Es wird bereits eine Testmail gesendet.");
+        return;
+    }
+    test_to_all_  = server_.hasArg("all") && server_.arg("all") == "1";
+    test_pending_ = true;
+    Serial.println(test_to_all_ ? "Portal: Testmail an alle Empfaenger angefordert"
+                                : "Portal: Testmail an SMTP-Konto angefordert");
+    server_.send(200, "text/plain", "Testmail vorgemerkt");
 }
 
 void WebPortal::handleApiReset() {

@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 ### Added
 * **Event Handshake:** Event messages (`STATUS NEW MAIL`, `STATUS BATTERY LOW`) now carry a random nonce and are acknowledged by the gateway with `ACK #NONCE`. The sender retries up to three times and only sets its RTC flag after a confirmed delivery; the gateway answers duplicates with a repeated ACK but processes them only once. Messages without a nonce (old sender firmware) are still accepted, so the gateway can be updated first.
+* **Mail Log:** The SMTP client records the last dispatch cycle (subject, trigger, recipient count and every attempt with time, duration and the failing protocol step plus server reply). Shown in the portal via the new endpoint `/api/maillog`.
+* **Test Mail:** New portal button (`POST /api/testmail`) to send a test email either to the SMTP account itself or to all recipients. The dispatch runs in the main loop, outside of LoRa packet bursts.
 * **Climate History:** The web portal now shows 24-hour temperature and humidity charts (SVG, no external libraries) with daily min/max. The gateway samples the BME280 every 5 minutes into a 288-entry ring buffer in RTC memory, which survives software restarts (WiFi loss, config change, watchdog) but not a power loss. New endpoint `/api/history`. Recording requires a valid NTP time.
 ### Changed
 * **Temperature Calibration:** Applied a −0.7 °C offset to the gateway BME280 temperature (OLED, portal, history), determined against an external reference sensor.

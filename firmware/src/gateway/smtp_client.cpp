@@ -11,6 +11,13 @@
 #include <WiFiClientSecure.h>
 #include <base64.h>
 #include "esp_task_wdt.h"
+#include <time.h>
+
+// Aktuelle Unix-Zeit, 0 wenn noch keine NTP-Zeit vorliegt
+static uint32_t unixNow() {
+    time_t now = time(nullptr);
+    return now > 1700000000 ? (uint32_t)now : 0;
+}
 
 static const uint32_t SMTP_TIMEOUT_MS = 15000;
 static const int      MAX_RETRIES     = 5;
@@ -58,7 +65,8 @@ static bool sendCommand(WiFiClientSecure& tls, const String& cmd, String& err) {
 bool SmtpClient::dispatch(const std::vector<String>& targets,
                           const String& subject,
                           const String& body,
-                          LogCallback log_cb) {
+                          LogCallback log_cb,
+                          const String& source) {
     auto logEvent = [&](const String& console_text, const String& oled_text) {
         if (log_cb) {
             log_cb(console_text, oled_text);
@@ -67,8 +75,20 @@ bool SmtpClient::dispatch(const std::vector<String>& targets,
         }
     };
 
+    // Neues Protokoll fuer diesen Versandzyklus anlegen
+    log_ = MailLog();
+    log_.valid      = true;
+    log_.ts         = unixNow();
+    log_.subject    = subject;
+    log_.source     = source;
+    log_.recipients = (uint8_t)targets.size();
+
     if (targets.empty()) {
         logEvent("Abbruch: Keine gueltigen Empfaenger", "Err No Target");
+        MailAttempt a;
+        a.ts  = log_.ts;
+        a.err = "Keine Empfaenger konfiguriert";
+        log_.attempts.push_back(a);
         return false;
     }
 
@@ -82,21 +102,33 @@ bool SmtpClient::dispatch(const std::vector<String>& targets,
         tls.setCACert(GTS_ROOT_R1);
         tls.setTimeout(SMTP_TIMEOUT_MS / 1000);
 
+        MailAttempt rec;
+        rec.nr = (uint8_t)attempt;
+        rec.ts = unixNow();
+        uint32_t attempt_start = millis();
+
         String err;
+        String step;  // aktueller Protokollschritt fuer das Fehlerprotokoll
         bool ok = false;
 
         do {
             esp_task_wdt_reset();
+            step = "Verbindung";
             if (!tls.connect(host_.c_str(), port_)) {
-                err = "Verbindungsaufbau fehlgeschlagen";
+                err = "TLS-Verbindungsaufbau fehlgeschlagen";
                 break;
             }
+            step = "Begruessung";
             if (!readResponse(tls, err)) break;
+            step = "EHLO";
             if (!sendCommand(tls, "EHLO esp32", err)) break;
+            step = "Anmeldung";
             if (!sendCommand(tls, "AUTH LOGIN", err)) break;
             if (!sendCommand(tls, base64::encode(user_), err)) break;
             if (!sendCommand(tls, base64::encode(pass_), err)) break;
+            step = "Absender";
             if (!sendCommand(tls, "MAIL FROM:<" + user_ + ">", err)) break;
+            step = "Empfaenger";
 
             bool rcpt_ok = true;
             for (const String& r : targets) {
@@ -107,6 +139,7 @@ bool SmtpClient::dispatch(const std::vector<String>& targets,
             }
             if (!rcpt_ok) break;
 
+            step = "Daten";
             if (!sendCommand(tls, "DATA", err)) break;
 
             // Empfaengerliste fuer den To-Header zusammenfuegen
@@ -124,6 +157,7 @@ bool SmtpClient::dispatch(const std::vector<String>& targets,
             msg += "Moin zusammen,\r\n\r\n";
             msg += body + "\r\n";
             msg += "Liebe Gruesse,\r\nJonas\r\n.\r\n";
+            step = "Nachricht";
             tls.print(msg);
 
             if (!readResponse(tls, err)) break;
@@ -133,12 +167,18 @@ bool SmtpClient::dispatch(const std::vector<String>& targets,
 
         tls.stop();
 
+        rec.dur_ms = millis() - attempt_start;
+        rec.ok     = ok;
+        if (!ok) rec.err = step + ": " + err;
+        log_.attempts.push_back(rec);
+
         if (ok) {
+            log_.ok = true;
             logEvent("Versand erfolgreich", "Mail Sent OK");
             return true;
         }
 
-        logEvent("SMTP Fehler: " + err, "SMTP Err " + String(attempt));
+        logEvent("SMTP Fehler: " + rec.err, "SMTP Err " + String(attempt));
         if (attempt < MAX_RETRIES) {
             for (int i = 0; i < 10; i++) {
                 esp_task_wdt_reset();

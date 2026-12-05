@@ -395,6 +395,7 @@ void setup() {
     // Web-Portal und mDNS starten
     portal.begin(&cfg, cfg.readString("portal_pass"));
     portal.attachStatusText(&sys_status);
+    portal.attachMailer(mailer);
     portal.setClimateProvider([](float& temp, float& hum) -> bool {
         if (!bme_ok) return false;
         temp = readTemperatureCalibrated();
@@ -503,11 +504,32 @@ void loop() {
             for (const PendingMail& m : pending_mails) {
                 esp_task_wdt_reset();
                 mailer->dispatch(recipients, m.subject, m.body,
-                    [](const String& c, const String& o) { logUi(c, o); });
+                    [](const String& c, const String& o) { logUi(c, o); },
+                    "Ereignis");
             }
             pending_mails.clear();
             logUi("Sequenz abgeschlossen, zurueck in Bereitschaft", "RX Ready");
         }
+    }
+
+    // Testmail aus dem Portal. Nur ausserhalb eines Paket-Bursts, damit
+    // Quittungen und Kommandos fuer den Sender Vorrang haben.
+    if (portal.testMailPending() && !msg_flag) {
+        ensureNetwork();
+        std::vector<String> targets;
+        if (portal.testMailToAll()) {
+            targets = recipients;
+        } else {
+            String self = cfg.readString("smtp_user");
+            if (self.length() > 0) targets.push_back(self);
+        }
+        mailer->dispatch(targets, "Testmail Briefkastensensor",
+            "Dies ist eine Testnachricht aus dem Web-Portal des Gateways. "
+            "Der E-Mail-Versand funktioniert.",
+            [](const String& c, const String& o) { logUi(c, o); },
+            "Test");
+        portal.clearTestMail();
+        logUi("Testmail abgeschlossen, zurueck in Bereitschaft", "RX Ready");
     }
 
     delay(20);

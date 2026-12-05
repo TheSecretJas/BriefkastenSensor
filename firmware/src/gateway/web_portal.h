@@ -20,6 +20,7 @@
 #include <WebServer.h>
 #include <functional>
 #include "../common/nvs_config.h"
+#include "smtp_client.h"
 
 // Klimaverlauf: ein Messwert alle 5 Minuten, 288 Werte = 24 Stunden.
 // Zeitstempel als Unix-Zeit (NTP), Werte als Zehntel (21.4 C -> 214).
@@ -62,6 +63,16 @@ public:
 
     void setClimateProvider(ClimateProvider p) { climate_ = p; }
 
+    // Zugriff auf das Versandprotokoll des SMTP-Clients
+    void attachMailer(const SmtpClient* mailer) { mailer_ = mailer; }
+
+    // Testmail: vom Portal angefordert, von der Hauptschleife ausgefuehrt,
+    // damit der blockierende Versand nicht im HTTP-Handler laeuft.
+    // to_all = true: an alle Empfaenger, sonst nur an das SMTP-Konto.
+    bool testMailPending() const { return test_pending_; }
+    bool testMailToAll() const { return test_to_all_; }
+    void clearTestMail() { test_pending_ = false; }
+
     // Statuszeile des Gateways (gleicher Text wie auf dem OLED)
     void attachStatusText(const String* status) { status_text_ = status; }
 
@@ -72,6 +83,8 @@ private:
     void handleApiReset();
     void handleApiConfig();
     void handleApiHistory();
+    void handleApiMailLog();
+    void handleApiTestMail();
     void sampleClimate();
 
     WebServer       server_{80};
@@ -81,6 +94,9 @@ private:
     const String*   status_text_ = nullptr;
     RemoteState     remote_;
     volatile bool   reset_pending_ = false;
+    const SmtpClient* mailer_ = nullptr;
+    bool            test_pending_ = false;
+    bool            test_to_all_  = false;
     uint32_t        restart_at_ms_ = 0;
 };
 

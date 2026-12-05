@@ -22,7 +22,8 @@ Akkuspannung (Warnung unter 3.45 V, Rücksetzen über 3.60 V).
 Zusätzlich sendet der Sender bei jedem Aufwachen ein SYNC-Paket mit
 Flags, Akkuspannung und Distanz. Das Gateway zeigt diese Werte zusammen
 mit dem Raumklima in einem Web-Portal unter http://briefkastensensor.local/
-an, inklusive Temperatur- und Feuchteverlauf der letzten 24 Stunden.
+an, inklusive Temperatur- und Feuchteverlauf der letzten 24 Stunden,
+einem Protokoll des letzten E-Mail-Versands und einem Testmail-Button.
 Über das Portal lassen sich WLAN-, SMTP- und Empfänger-Einstellungen
 ändern sowie die Sender-Flags ferngesteuert zurücksetzen: Nach jedem
 SYNC lauscht der Sender zwei Sekunden auf Kommandos, das Gateway stellt
