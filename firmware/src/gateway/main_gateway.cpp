@@ -20,7 +20,16 @@
 // http://briefkastensensor.local/ bereit. Es zeigt den Zustand des
 // Sendemoduls (SYNC-Pakete: Flags, Akkuspannung, Distanz), erlaubt
 // Konfigurationsaenderungen und kann ein Flag-Reset-Kommando an den
-// Sender zustellen. SYNC-Pakete loesen keine E-Mail aus.
+// Sender zustellen.
+//
+// Benachrichtigungsstatus: Das Gateway merkt sich (im NVS), ob fuer
+// den aktuellen Posteinwurf bzw. die aktuelle Akkuwarnung bereits eine
+// E-Mail verschickt wurde. Meldet ein SYNC-Paket ein gesetztes Flag,
+// zu dem keine E-Mail ging (Ereignispaket verloren, z. B. waehrend
+// eines blockierenden Mailversands oder Neustarts, beim alten Sender
+// ohne Handshake), wird die E-Mail nachgeholt. Ein geloeschtes Flag im
+// SYNC setzt den Status zurueck. Das verhindert zugleich doppelte
+// E-Mails, wenn ein Ereignis wegen verlorener Quittung erneut kommt.
 
 #include <Arduino.h>
 #include <Wire.h>
@@ -32,6 +41,7 @@
 #include <Adafruit_BME280.h>
 #include "esp_task_wdt.h"
 #include <time.h>
+#include <Preferences.h>
 
 #include "../common/nvs_config.h"
 #include "../common/aes_crypto.h"
@@ -96,6 +106,15 @@ bool     bme_ok       = false;
 
 // Nonce des zuletzt verarbeiteten Ereignisses fuer die Duplikaterkennung
 uint32_t last_evt_nonce = 0;
+
+// Benachrichtigungsstatus (siehe Dateikopf), im NVS gesichert
+bool mail_notified = false;
+bool batt_notified = false;
+// Im laufenden Burst eingetroffene Ereignisse. Ein SYNC mit
+// geloeschtem Flag im selben Burst bedeutet beim neuen Sender nur,
+// dass die Quittung nicht ankam, und setzt den Status nicht zurueck.
+bool burst_mail_evt = false;
+bool burst_batt_evt = false;
 
 // Aufgeschobener E-Mail-Versand: wird erst nach dem Abarbeiten
 // eines Paket-Bursts ausgefuehrt, damit Quittung und Reset-Kommando
@@ -169,6 +188,66 @@ static void logUi(const String& console_text, const String& oled_text = "",
     sys_status = oled_text.length() ? oled_text : console_text.substring(0, 16);
     status_until = millis() / 1000 + duration_s;
     updateScreen();
+}
+
+// ------------------------------------------------------------
+// Ruhetext der OLED-Statuszeile: zeigt liegende Post und Akkuwarnung
+// statt "RX Ready" (max. 21 Zeichen)
+// ------------------------------------------------------------
+static String idleStatus() {
+    if (mail_notified && batt_notified) return "Post da, Akku laden";
+    if (mail_notified) return "Post im Briefkasten";
+    if (batt_notified) return "Akku laden";
+    return "RX Ready";
+}
+
+// ------------------------------------------------------------
+// Benachrichtigungsstatus laden und speichern (nur bei Aenderung)
+// ------------------------------------------------------------
+static void loadNotifyState() {
+    Preferences p;
+    if (p.begin("gw_state", true)) {
+        mail_notified = p.getBool("mail", false);
+        batt_notified = p.getBool("batt", false);
+        p.end();
+    }
+}
+
+static void saveNotifyState() {
+    Preferences p;
+    if (p.begin("gw_state", false)) {
+        p.putBool("mail", mail_notified);
+        p.putBool("batt", batt_notified);
+        p.end();
+    }
+}
+
+static void setMailNotified(bool v) {
+    if (mail_notified == v) return;
+    mail_notified = v;
+    saveNotifyState();
+    updateScreen();
+}
+
+static void setBattNotified(bool v) {
+    if (batt_notified == v) return;
+    batt_notified = v;
+    saveNotifyState();
+    updateScreen();
+}
+
+static void queueMailAlert(const char* note) {
+    alert_active = true;
+    alert_time = millis() / 1000;
+    pending_mails.push_back({"Posteinwurf",
+        String("Die Sensorik meldet einen Einwurf, neue Post liegt zur Abholung bereit.") + note});
+    setMailNotified(true);
+}
+
+static void queueBattAlert(const char* note) {
+    pending_mails.push_back({"Akku kritisch",
+        String("Die Akkuspannung am Sendemodul ist unter die kritische Schwelle gefallen. Bitte aufladen!") + note});
+    setBattNotified(true);
 }
 
 // ------------------------------------------------------------
@@ -311,7 +390,6 @@ static void handlePacket() {
     String decoded = crypto.decrypt(payload, len);
     if (decoded.length() == 0) return;
 
-    uint32_t now = millis() / 1000;
     uint32_t nonce = 0;
 
     if (decoded.startsWith("SYNC ")) {
@@ -323,6 +401,22 @@ static void handlePacket() {
             portal.updateRemote((uint8_t)mail, (uint8_t)batt, volt, (uint16_t)dist);
             Serial.print("Sync empfangen: ");
             Serial.println(decoded);
+
+            // Abgleich mit dem Benachrichtigungsstatus
+            if (mail && !mail_notified) {
+                logUi("Post laut Sync ohne Meldung, E-Mail wird nachgeholt", "Valid Alert");
+                queueMailAlert(" (Nachgemeldet: das Ereignispaket kam nicht an.)");
+            } else if (!mail && mail_notified && !burst_mail_evt) {
+                Serial.println("Briefkasten laut Sync leer, Status zurueckgesetzt");
+                setMailNotified(false);
+            }
+            if (batt && !batt_notified) {
+                logUi("Akku laut Sync kritisch ohne Meldung, E-Mail wird nachgeholt", "Batt Alert");
+                queueBattAlert(" (Nachgemeldet: das Ereignispaket kam nicht an.)");
+            } else if (!batt && batt_notified && !burst_batt_evt) {
+                Serial.println("Akku laut Sync in Ordnung, Status zurueckgesetzt");
+                setBattNotified(false);
+            }
 
             // Vorgemerktes Reset-Kommando im Empfangsfenster zustellen
             if (portal.resetPending()) {
@@ -336,26 +430,30 @@ static void handlePacket() {
     } else if (matchEvent(decoded, "STATUS NEW MAIL", nonce)) {
         // Empfang sofort quittieren, der Sender wartet nur kurz
         if (nonce != 0) sendAck(nonce);
+        burst_mail_evt = true;
         if (nonce != 0 && nonce == last_evt_nonce) {
             Serial.println("Duplikat erkannt, nur Quittung wiederholt");
+        } else if (mail_notified) {
+            last_evt_nonce = nonce;
+            Serial.println("Post bereits gemeldet, keine weitere E-Mail");
         } else {
             last_evt_nonce = nonce;
-            alert_active = true;
-            alert_time = now;
             logUi("Neuer Postalarm", "Valid Alert");
-            pending_mails.push_back({"Posteinwurf",
-                "Die Sensorik meldet einen Einwurf, neue Post liegt zur Abholung bereit."});
+            queueMailAlert("");
         }
 
     } else if (matchEvent(decoded, "STATUS BATTERY LOW", nonce)) {
         if (nonce != 0) sendAck(nonce);
+        burst_batt_evt = true;
         if (nonce != 0 && nonce == last_evt_nonce) {
             Serial.println("Duplikat erkannt, nur Quittung wiederholt");
+        } else if (batt_notified) {
+            last_evt_nonce = nonce;
+            Serial.println("Akku bereits gemeldet, keine weitere E-Mail");
         } else {
             last_evt_nonce = nonce;
             logUi("Batteriewarnung", "Batt Alert");
-            pending_mails.push_back({"Akku kritisch",
-                "Die Akkuspannung am Sendemodul ist unter die kritische Schwelle gefallen. Bitte aufladen!"});
+            queueBattAlert("");
         }
 
     } else {
@@ -373,6 +471,7 @@ void setup() {
         delay(10000);
         ESP.restart();
     }
+    loadNotifyState();
     uint8_t key[AesCrypto::KEY_LEN];
     if (cfg.readBlob("aes_main", key, sizeof(key)) != AesCrypto::KEY_LEN) {
         Serial.println("Fehler: AES Schluessel ungueltig, Neustart in 10 s");
@@ -462,7 +561,7 @@ void setup() {
     esp_task_wdt_init(WDT_TIMEOUT_S, true);
     esp_task_wdt_add(NULL);
 
-    logUi("Gateway betriebsbereit", "RX Ready");
+    logUi("Gateway betriebsbereit", idleStatus());
 }
 
 void loop() {
@@ -473,8 +572,8 @@ void loop() {
     portal.handle();
 
     // Statuszeile nach Ablauf der Anzeigedauer zuruecksetzen
-    if (sys_status != "RX Ready" && now > status_until) {
-        sys_status = "RX Ready";
+    if (now > status_until && sys_status != idleStatus()) {
+        sys_status = idleStatus();
         updateScreen();
     }
 
@@ -493,6 +592,8 @@ void loop() {
     // werden koennen.
     if (msg_flag) {
         msg_flag = false;
+        burst_mail_evt = false;
+        burst_batt_evt = false;
         handlePacket();
 
         uint32_t burst_start = millis();
@@ -516,7 +617,7 @@ void loop() {
                     "Ereignis");
             }
             pending_mails.clear();
-            logUi("Sequenz abgeschlossen, zurueck in Bereitschaft", "RX Ready");
+            logUi("Sequenz abgeschlossen, zurueck in Bereitschaft", idleStatus());
         }
     }
 
@@ -530,7 +631,7 @@ void loop() {
             [](const String& c, const String& o) { logUi(c, o); },
             "Test");
         portal.clearTestMail();
-        logUi("Testmail abgeschlossen, zurueck in Bereitschaft", "RX Ready");
+        logUi("Testmail abgeschlossen, zurueck in Bereitschaft", idleStatus());
     }
 
     delay(20);

@@ -33,6 +33,12 @@ eingetragenen Standort.
 SYNC lauscht der Sender zwei Sekunden auf Kommandos, das Gateway stellt
 vorgemerkte Befehle in genau diesem Fenster zu (Class-A-Prinzip).
 
+Das Gateway merkt sich, ob zu einer liegenden Post bzw. Akkuwarnung
+schon eine E-Mail ging. Meldet ein SYNC ein gesetztes Flag ohne
+vorherige E-Mail (Ereignispaket verloren), wird die E-Mail nachgeholt.
+Das OLED zeigt in der Statuszeile "Post im Briefkasten" bzw.
+"Akku laden", solange das jeweilige Flag gesetzt ist.
+
 ## Hardware
 
 | Komponente | Funktion |

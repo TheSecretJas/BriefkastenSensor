@@ -18,6 +18,8 @@ All notable changes to this project will be documented in this file.
 * **Power Management:** Increased the deep-sleep interval from 1 h to 2 h.
 * **Gateway Burst Window:** Raised the wait for follow-up packets from 800 ms to 3 s, so a sender retry after a lost ACK is still acknowledged before the blocking email dispatch starts.
 ### Fixed
+* **Lost Event Packets:** An event packet arriving while the gateway was busy (blocking SMTP dispatch, e.g. a test mail, or a restart) was lost, and the old sender firmware never repeats it, so no email was sent although the portal showed the mail flag. The gateway now stores in NVS whether the current mail/battery flag was already notified. A SYNC reporting a set flag without a prior email triggers the email ("Nachgemeldet"); a cleared flag resets the state. Repeated events of an already notified flag (lost ACK) no longer cause a second email.
+* **OLED Status Line:** Shows "Post im Briefkasten" / "Akku laden" instead of "RX Ready" while the respective flag is set.
 * **TLS Verification Failure:** SMTP connections failed with mbedtls error -9984 (certificate verification failed) although the clock was set. The single embedded GTS Root R1 was replaced by a bundle of Google roots (GTS Root R1, R3, R4, GlobalSign ECC Root CA R4) in `google_roots.h`, covering both RSA and ECDSA chains. The mbedtls error code and text are now included in the mail log.
 * **Multiple Events per Wake Cycle:** Battery and mail alerts arriving in the same burst now each trigger their own email; previously the second event overwrote the first.
 
