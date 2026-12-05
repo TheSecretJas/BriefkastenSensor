@@ -200,10 +200,6 @@ async function poll(){
   document.getElementById('hum').textContent=d.climate_ok?d.hum.toFixed(1)+" %":"-";
   document.getElementById('status').textContent=d.status;
   document.getElementById('fw').textContent=d.fw;
-  if(!d.ota_allowed&&!otaBusy){
-   document.getElementById('btnOta').disabled=true;
-   document.getElementById('otaMsg').textContent="Firmware-Update ist gesperrt, solange kein Portal-Passwort gesetzt ist (PORTAL_PASS in der .env, dann einmal provisionieren).";
-  }
   const b=document.getElementById('btnReset');
   b.disabled=d.reset_pending;
   b.textContent=d.reset_pending?"Reset wartet auf Sender...":"Sender-Flags zur\u00FCcksetzen";
@@ -509,7 +505,6 @@ void WebPortal::handleApiStatus() {
     json += ",\"status\":\"" + jsonEscape(status_text_ ? *status_text_ : String("")) + "\"";
     json += ",\"fw\":\"" + String(FW_BUILD) + "\"";
     json += ",\"fw_id\":\"" + String(FW_ID) + "\"";
-    json += ",\"ota_allowed\":" + String(pass_.length() > 0 ? "true" : "false");
     json += "}";
     server_.send(200, "application/json", json);
 }
@@ -604,7 +599,8 @@ void WebPortal::handleApiTestMail() {
 // ------------------------------------------------------------
 // Firmware-Upload (OTA). Wird vom WebServer blockweise aufgerufen.
 // Sicherheitsregeln:
-//  - nur mit gesetztem Portal-Passwort und gueltiger Anmeldung
+//  - mit gesetztem Portal-Passwort nur nach gueltiger Anmeldung,
+//    ohne Passwort offen fuer alle Geraete im LAN (bewusste Wahl)
 //  - Datei muss die Gateway-Kennung FW_ID enthalten
 //  - Update.end(true) prueft das Image, erst dann wird die neue
 //    Partition als Startpartition gesetzt
@@ -644,11 +640,9 @@ void WebPortal::handleOtaUpload() {
         ota_tail_len_ = 0;
         ota_err_      = "";
 
-        if (pass_.length() == 0) {
-            ota_err_ = "Firmware-Update nur mit gesetztem Portal-Passwort erlaubt.";
-            return;
-        }
-        if (!server_.authenticate("admin", pass_.c_str())) {
+        // Ohne Portal-Passwort ist das Update bewusst offen (Heimnetz),
+        // mit Passwort ist eine gueltige Anmeldung erforderlich
+        if (pass_.length() > 0 && !server_.authenticate("admin", pass_.c_str())) {
             ota_err_ = "Nicht angemeldet.";
             return;
         }
@@ -702,11 +696,6 @@ void WebPortal::handleOtaUpload() {
 }
 
 void WebPortal::handleOtaFinish() {
-    if (pass_.length() == 0) {
-        server_.send(403, "text/plain",
-                     "Firmware-Update ist ohne Portal-Passwort gesperrt.");
-        return;
-    }
     if (!requireAuth()) return;
 
     if (ota_ok_) {
