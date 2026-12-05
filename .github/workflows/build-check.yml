@@ -68,3 +68,37 @@ jobs:
           else
             ! grep -q "BKS-FW-ID:gateway" "$BIN" || { echo "Gateway-Kennung in fremdem Image"; exit 1; }
           fi
+
+      - name: Gateway-Image fuer das Portal-Update pruefen
+        # Das Portal schreibt die Datei in die zweite App-Partition (OTA).
+        # Geprueft wird, dass das Image hineinpasst und dass Pruefsumme und
+        # SHA-256 des Images gueltig sind (sonst lehnt Update.end() es ab).
+        if: matrix.environment == 'gateway'
+        run: |
+          BUILD=firmware/.pio/build/gateway
+          python3 - "$BUILD/partitions.bin" "$BUILD/firmware.bin" << 'PY'
+          import os, struct, sys
+          parts, image = sys.argv[1], sys.argv[2]
+          data = open(parts, "rb").read()
+          ota = []
+          for i in range(0, len(data), 32):
+              magic, ptype, sub, off, size = struct.unpack("<HBBII", data[i:i + 12])
+              if magic != 0x50AA:
+                  continue
+              if ptype == 0 and 0x10 <= sub <= 0x1F:  # App, ota_0 .. ota_15
+                  ota.append(size)
+          if len(ota) < 2:
+              sys.exit("Keine zwei OTA-Partitionen, Portal-Update nicht moeglich")
+          img = os.path.getsize(image)
+          slot = min(ota)
+          print(f"Image {img} Bytes, OTA-Slot {slot} Bytes ({100 * img / slot:.1f} %)")
+          if img > slot:
+              sys.exit("Image passt nicht in die OTA-Partition")
+          PY
+          pip install --quiet "esptool>=4.7,<5"
+          esptool.py --chip esp32s3 image_info "$BUILD/firmware.bin" | tee image_info.txt
+          if grep -qi "invalid" image_info.txt; then
+            echo "Image-Pruefsumme oder Hash ungueltig"; exit 1
+          fi
+          grep -qiE "^Checksum: .*\(valid\)" image_info.txt || { echo "Pruefsumme nicht bestaetigt"; exit 1; }
+          grep -qiE "^Validation Hash: .*\(valid\)" image_info.txt || { echo "SHA-256 nicht bestaetigt"; exit 1; }
