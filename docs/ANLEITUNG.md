@@ -95,6 +95,7 @@ Das Gateway zuerst einrichten, damit es bereitsteht, sobald der Sender das erste
 - Konfigurationsänderungen im Portal (WLAN, SMTP, Empfänger) lösen einen Neustart des Gateways aus. Der AES-Schlüssel ist bewusst nur über eine erneute Provisionierung änderbar und muss dann auf BEIDEN Chips erneuert werden.
 - Ein Power-Cycle des Senders (Akku ab und wieder an) setzt beide Flags auf null.
 - Schlägt der E-Mail-Versand mit TLS-Fehlern fehl, zuerst prüfen, ob im Bootlog "Systemzeit gesetzt" erscheint (NTP braucht Internetzugang). Bleibt es bei Fehlern, könnte Google die Zertifikatskette gewechselt haben; dann `src/gateway/google_roots.h` gemäß README aktualisieren. Die genaue Fehlerursache von mbedtls steht im Versandprotokoll des Portals.
+- Firmware-Update ohne USB: `pio run -e gateway` bauen, dann im Portal unter "Firmware-Update" die Datei `.pio/build/gateway/firmware.bin` hochladen (oder `briefkastensensor-gateway-*.bin` aus einem GitHub-Release). Das Gateway lehnt Dateien ohne Gateway-Kennung ab (z. B. die Sender-Firmware) und startet nach erfolgreichem Update neu; "Installierte Version" zeigt danach den neuen Build-Zeitpunkt. Voraussetzung ist ein gesetztes Portal-Passwort (`PORTAL_PASS`). Startet eine neue Firmware nicht sauber, hilft nur das Flashen per USB.
 - Upload schlägt fehl / Port nicht gefunden: anderes USB-Kabel testen, Download-Modus erzwingen (PRG halten, RST tippen, PRG loslassen), unter Windows Treiber prüfen. Wählt PlatformIO den falschen Port, diesen explizit angeben: `--upload-port COM5` (Windows) bzw. `--upload-port /dev/ttyUSB0` (Linux).
 - "Could not open COM5, the port doesn't exist" bzw. "Zugriff verweigert": meist hält ein anderes Programm (z. B. ein noch offener serieller Monitor oder Thonny) den Port belegt. Programm schließen und Upload wiederholen.
 
@@ -104,6 +105,7 @@ Das Gateway zuerst einrichten, damit es bereitsteht, sobald der Sender das erste
 pio run -e provision -t erase     Flash vollständig löschen (einmalig pro Board)
 pio run -e provision -t upload    Zugangsdaten aus der .env in den NVS schreiben
 pio run -e gateway -t upload      Gateway-Firmware flashen
+pio run -e gateway                Gateway-Firmware nur bauen (für Portal-Update)
 pio run -e sender -t upload       Sender-Firmware flashen
 pio device monitor -b 115200      Serielle Ausgabe ansehen (Strg+C beendet)
 ```

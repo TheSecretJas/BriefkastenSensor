@@ -56,3 +56,15 @@ jobs:
 
       - name: Firmware bauen (${{ matrix.environment }})
         run: pio run -d firmware -e ${{ matrix.environment }}
+
+      - name: Firmware-Kennung pruefen (${{ matrix.environment }})
+        # Das Gateway akzeptiert per Portal nur Images mit dieser Kennung.
+        # Sie muss im Gateway-Image stehen und darf in keinem anderen sein,
+        # sonst koennte die falsche Firmware auf das Gateway gelangen.
+        run: |
+          BIN=firmware/.pio/build/${{ matrix.environment }}/firmware.bin
+          if [ "${{ matrix.environment }}" = "gateway" ]; then
+            grep -q "BKS-FW-ID:gateway" "$BIN" || { echo "Kennung fehlt im Gateway-Image"; exit 1; }
+          else
+            ! grep -q "BKS-FW-ID:gateway" "$BIN" || { echo "Gateway-Kennung in fremdem Image"; exit 1; }
+          fi

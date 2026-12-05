@@ -84,6 +84,9 @@ private:
     void handleApiHistory();
     void handleApiMailLog();
     void handleApiTestMail();
+    void handleOtaUpload();
+    void handleOtaFinish();
+    void scanFirmwareId(const uint8_t* data, size_t len);
     void sampleClimate();
 
     WebServer       server_{80};
@@ -95,6 +98,15 @@ private:
     volatile bool   reset_pending_ = false;
     const SmtpClient* mailer_ = nullptr;
     bool            test_pending_ = false;
+
+    // Zustand eines laufenden Firmware-Uploads
+    bool            ota_active_   = false;
+    bool            ota_ok_       = false;
+    bool            ota_id_found_ = false;
+    size_t          ota_bytes_    = 0;
+    String          ota_err_;
+    uint8_t         ota_tail_[32];
+    size_t          ota_tail_len_ = 0;
     uint32_t        restart_at_ms_ = 0;
 };
 

@@ -10,9 +10,26 @@
 #include <WiFi.h>
 #include <ESPmDNS.h>
 #include <time.h>
+#include <Update.h>
 #include "esp_attr.h"
+#include "esp_task_wdt.h"
 
 static const char* MDNS_HOSTNAME = "briefkastensensor";
+
+// ------------------------------------------------------------
+// Firmware-Kennung: steht als Klartext in jeder Gateway-Firmware.
+// Beim Upload wird die Datei danach durchsucht, damit nicht
+// versehentlich die Sender- oder Provisionierungs-Firmware auf
+// das Gateway gespielt wird (beide sind gueltige ESP32-Images).
+// ------------------------------------------------------------
+// Die Kennung wird zusaetzlich in /api/status ausgegeben. Das stellt
+// sicher, dass der Text am Stueck im Image steht und nicht durch
+// Compiler-Optimierung des Vergleichs entfaellt. Die CI prueft das.
+static const char FW_ID[] = "BKS-FW-ID:gateway";
+static const size_t FW_ID_LEN = sizeof(FW_ID) - 1;
+
+// Build-Zeitpunkt als einfache Versionskennung im Portal
+static const char FW_BUILD[] = __DATE__ " " __TIME__;
 
 // ------------------------------------------------------------
 // Klimaverlauf als Ringpuffer im RTC-RAM. RTC_NOINIT_ATTR sorgt
@@ -120,10 +137,24 @@ static const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
  <div class="row"><span>Betreff</span><span id="mlSubj">-</span></div>
  <div class="row"><span>Zeitpunkt</span><span id="mlTime">-</span></div>
  <table class="log" id="mlTable"></table>
+ <p class="note" id="mlHint" style="color:#c00"></p>
  <button id="btnTest" onclick="doTest()">Testmail senden</button>
  <p class="note">Der Versand blockiert das Gateway f&uuml;r einige Sekunden.
  Eine in dieser Zeit eintreffende Meldung des Senders wird durch den
  Handshake im n&auml;chsten Zyklus wiederholt.</p>
+</div>
+
+<div class="card">
+ <h2 style="margin-top:0">Firmware-Update</h2>
+ <div class="row"><span>Installierte Version</span><span class="val" id="fw">-</span></div>
+ <input type="file" id="fwFile" accept=".bin">
+ <button id="btnOta" onclick="doOta()">Firmware hochladen</button>
+ <progress id="otaProg" max="100" value="0" style="width:100%;margin-top:10px;display:none"></progress>
+ <p class="note" id="otaMsg">Nur die Gateway-Firmware hochladen
+ (<code>.pio/build/gateway/firmware.bin</code> bzw.
+ <code>briefkastensensor-gateway-*.bin</code> aus dem Release). Das Gateway
+ pr&uuml;ft die Datei, schreibt sie in die zweite App-Partition und startet
+ danach neu. W&auml;hrend des Uploads werden keine Funkpakete verarbeitet.</p>
 </div>
 
 <div class="card">
@@ -168,6 +199,11 @@ async function poll(){
   document.getElementById('temp').textContent=d.climate_ok?d.temp.toFixed(1)+" \u00B0C":"-";
   document.getElementById('hum').textContent=d.climate_ok?d.hum.toFixed(1)+" %":"-";
   document.getElementById('status').textContent=d.status;
+  document.getElementById('fw').textContent=d.fw;
+  if(!d.ota_allowed&&!otaBusy){
+   document.getElementById('btnOta').disabled=true;
+   document.getElementById('otaMsg').textContent="Firmware-Update ist gesperrt, solange kein Portal-Passwort gesetzt ist (PORTAL_PASS in der .env, dann einmal provisionieren).";
+  }
   const b=document.getElementById('btnReset');
   b.disabled=d.reset_pending;
   b.textContent=d.reset_pending?"Reset wartet auf Sender...":"Sender-Flags zur\u00FCcksetzen";
@@ -276,6 +312,10 @@ async function loadMailLog(){
       (a.ok?'OK':esc(a.err))+'</td></tr>';
   }
   document.getElementById('mlTable').innerHTML=h;
+  // Hinweis bei fehlgeschlagener Zertifikatspruefung
+  const tlsFail=!d.ok&&d.attempts.some(a=>/-9984|X509|verif/i.test(a.err));
+  document.getElementById('mlHint').textContent=tlsFail?
+   "Die Zertifikatspr\u00FCfung von smtp.gmail.com ist fehlgeschlagen. Vermutlich hat Google die Zertifikatskette ge\u00E4ndert: google_roots.h aktualisieren und neue Firmware \u00FCber das Firmware-Update einspielen.":"";
  }catch(e){}
 }
 async function doTest(){
@@ -283,6 +323,32 @@ async function doTest(){
  const r=await fetch('/api/testmail',{method:'POST'});
  if(!r.ok)alert(await r.text());
  loadMailLog();
+}
+let otaBusy=false;
+function doOta(){
+ const f=document.getElementById('fwFile').files[0];
+ const msg=document.getElementById('otaMsg');
+ if(!f){alert("Bitte zuerst eine .bin-Datei ausw\u00E4hlen.");return;}
+ if(!confirm("Firmware \""+f.name+"\" ("+(f.size/1024).toFixed(0)+" kB) auf das Gateway spielen?"))return;
+ const prog=document.getElementById('otaProg');
+ const btn=document.getElementById('btnOta');
+ otaBusy=true;btn.disabled=true;prog.style.display="block";prog.value=0;
+ msg.textContent="Upload l\u00E4uft...";
+ const fd=new FormData();fd.append('firmware',f,f.name);
+ const x=new XMLHttpRequest();
+ x.open('POST','/api/ota');
+ x.upload.onprogress=e=>{if(e.lengthComputable)prog.value=e.loaded/e.total*100;};
+ x.onload=()=>{
+  if(x.status==200){
+   prog.value=100;
+   msg.textContent=x.responseText+" Die Seite l\u00E4dt in 15 Sekunden neu.";
+   setTimeout(()=>location.reload(),15000);
+  }else{
+   msg.textContent="Fehler: "+x.responseText;otaBusy=false;btn.disabled=false;
+  }
+ };
+ x.onerror=()=>{msg.textContent="Verbindung w\u00E4hrend des Uploads abgebrochen.";otaBusy=false;btn.disabled=false;};
+ x.send(fd);
 }
 poll();loadConfig();loadHistory();loadMailLog();
 setInterval(poll,5000);setInterval(loadHistory,60000);setInterval(loadMailLog,5000);
@@ -321,6 +387,9 @@ bool WebPortal::begin(NvsConfig* cfg, const String& password) {
     server_.on("/api/history", HTTP_GET, [this]() { handleApiHistory(); });
     server_.on("/api/maillog", HTTP_GET, [this]() { handleApiMailLog(); });
     server_.on("/api/testmail", HTTP_POST, [this]() { handleApiTestMail(); });
+    server_.on("/api/ota", HTTP_POST,
+               [this]() { handleOtaFinish(); },
+               [this]() { handleOtaUpload(); });
     server_.onNotFound([this]() { server_.send(404, "text/plain", "Nicht gefunden"); });
     server_.begin();
 
@@ -438,6 +507,9 @@ void WebPortal::handleApiStatus() {
     json += ",\"temp\":" + String(temp, 1);
     json += ",\"hum\":" + String(hum, 1);
     json += ",\"status\":\"" + jsonEscape(status_text_ ? *status_text_ : String("")) + "\"";
+    json += ",\"fw\":\"" + String(FW_BUILD) + "\"";
+    json += ",\"fw_id\":\"" + String(FW_ID) + "\"";
+    json += ",\"ota_allowed\":" + String(pass_.length() > 0 ? "true" : "false");
     json += "}";
     server_.send(200, "application/json", json);
 }
@@ -527,6 +599,125 @@ void WebPortal::handleApiTestMail() {
     test_pending_ = true;
     Serial.println("Portal: Testmail an die Empfaenger angefordert");
     server_.send(200, "text/plain", "Testmail vorgemerkt");
+}
+
+// ------------------------------------------------------------
+// Firmware-Upload (OTA). Wird vom WebServer blockweise aufgerufen.
+// Sicherheitsregeln:
+//  - nur mit gesetztem Portal-Passwort und gueltiger Anmeldung
+//  - Datei muss die Gateway-Kennung FW_ID enthalten
+//  - Update.end(true) prueft das Image, erst dann wird die neue
+//    Partition als Startpartition gesetzt
+// ------------------------------------------------------------
+void WebPortal::scanFirmwareId(const uint8_t* data, size_t len) {
+    if (ota_id_found_) return;
+
+    // Ende des vorigen Blocks voranstellen, damit eine Kennung ueber
+    // eine Blockgrenze hinweg ebenfalls gefunden wird
+    static uint8_t scan[HTTP_UPLOAD_BUFLEN + sizeof(ota_tail_)];
+    size_t n = 0;
+    memcpy(scan, ota_tail_, ota_tail_len_);
+    n += ota_tail_len_;
+    size_t take = len > HTTP_UPLOAD_BUFLEN ? HTTP_UPLOAD_BUFLEN : len;
+    memcpy(scan + n, data, take);
+    n += take;
+
+    for (size_t i = 0; i + FW_ID_LEN <= n; i++) {
+        if (scan[i] == (uint8_t)FW_ID[0] && memcmp(scan + i, FW_ID, FW_ID_LEN) == 0) {
+            ota_id_found_ = true;
+            return;
+        }
+    }
+
+    ota_tail_len_ = n < FW_ID_LEN - 1 ? n : FW_ID_LEN - 1;
+    memcpy(ota_tail_, scan + n - ota_tail_len_, ota_tail_len_);
+}
+
+void WebPortal::handleOtaUpload() {
+    HTTPUpload& up = server_.upload();
+
+    if (up.status == UPLOAD_FILE_START) {
+        ota_active_   = false;
+        ota_ok_       = false;
+        ota_id_found_ = false;
+        ota_bytes_    = 0;
+        ota_tail_len_ = 0;
+        ota_err_      = "";
+
+        if (pass_.length() == 0) {
+            ota_err_ = "Firmware-Update nur mit gesetztem Portal-Passwort erlaubt.";
+            return;
+        }
+        if (!server_.authenticate("admin", pass_.c_str())) {
+            ota_err_ = "Nicht angemeldet.";
+            return;
+        }
+        Serial.print("OTA: Upload gestartet, Datei ");
+        Serial.println(up.filename);
+        if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
+            ota_err_ = String("Update kann nicht starten: ") + Update.errorString();
+            return;
+        }
+        ota_active_ = true;
+
+    } else if (up.status == UPLOAD_FILE_WRITE) {
+        if (!ota_active_) return;
+        // Der Upload laeuft in der Hauptschleife, Watchdog fuettern
+        esp_task_wdt_reset();
+        scanFirmwareId(up.buf, up.currentSize);
+        if (Update.write(up.buf, up.currentSize) != up.currentSize) {
+            ota_err_ = String("Schreibfehler: ") + Update.errorString();
+            Update.abort();
+            ota_active_ = false;
+            return;
+        }
+        ota_bytes_ += up.currentSize;
+
+    } else if (up.status == UPLOAD_FILE_END) {
+        if (!ota_active_) return;
+        ota_active_ = false;
+        if (!ota_id_found_) {
+            Update.abort();
+            ota_err_ = "Die Datei ist keine Gateway-Firmware (Kennung fehlt). "
+                       "Sender- oder Provisionierungs-Firmware erwischt?";
+            Serial.println("OTA: abgelehnt, Gateway-Kennung fehlt");
+            return;
+        }
+        if (!Update.end(true)) {
+            ota_err_ = String("Image ungueltig: ") + Update.errorString();
+            Serial.println("OTA: " + ota_err_);
+            return;
+        }
+        ota_ok_ = true;
+        Serial.print("OTA: erfolgreich, ");
+        Serial.print(ota_bytes_);
+        Serial.println(" Bytes geschrieben");
+
+    } else if (up.status == UPLOAD_FILE_ABORTED) {
+        if (ota_active_) Update.abort();
+        ota_active_ = false;
+        ota_err_ = "Upload abgebrochen.";
+        Serial.println("OTA: Upload abgebrochen");
+    }
+}
+
+void WebPortal::handleOtaFinish() {
+    if (pass_.length() == 0) {
+        server_.send(403, "text/plain",
+                     "Firmware-Update ist ohne Portal-Passwort gesperrt.");
+        return;
+    }
+    if (!requireAuth()) return;
+
+    if (ota_ok_) {
+        server_.send(200, "text/plain",
+                     "Update erfolgreich (" + String(ota_bytes_ / 1024) +
+                     " kB). Das Gateway startet neu.");
+        restart_at_ms_ = millis() + 1500;
+    } else {
+        server_.send(400, "text/plain",
+                     ota_err_.length() ? ota_err_ : String("Keine Datei empfangen."));
+    }
 }
 
 void WebPortal::handleApiReset() {

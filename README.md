@@ -23,7 +23,8 @@ Zusätzlich sendet der Sender bei jedem Aufwachen ein SYNC-Paket mit
 Flags, Akkuspannung und Distanz. Das Gateway zeigt diese Werte zusammen
 mit dem Raumklima in einem Web-Portal unter http://briefkastensensor.local/
 an, inklusive Temperatur- und Feuchteverlauf der letzten 24 Stunden,
-einem Protokoll des letzten E-Mail-Versands und einem Testmail-Button.
+einem Protokoll des letzten E-Mail-Versands, einem Testmail-Button und
+einem Firmware-Update per Upload (nur mit Portal-Passwort).
 Über das Portal lassen sich WLAN-, SMTP- und Empfänger-Einstellungen
 ändern sowie die Sender-Flags ferngesteuert zurücksetzen: Nach jedem
 SYNC lauscht der Sender zwei Sekunden auf Kommandos, das Gateway stellt
