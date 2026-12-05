@@ -12,6 +12,7 @@ All notable changes to this project will be documented in this file.
 * **Power Management:** Increased the deep-sleep interval from 1 h to 2 h.
 * **Gateway Burst Window:** Raised the wait for follow-up packets from 800 ms to 3 s, so a sender retry after a lost ACK is still acknowledged before the blocking email dispatch starts.
 ### Fixed
+* **TLS Verification Failure:** SMTP connections failed with mbedtls error -9984 (certificate verification failed) although the clock was set. The single embedded GTS Root R1 was replaced by a bundle of Google roots (GTS Root R1, R3, R4, GlobalSign ECC Root CA R4) in `google_roots.h`, covering both RSA and ECDSA chains. The mbedtls error code and text are now included in the mail log.
 * **Multiple Events per Wake Cycle:** Battery and mail alerts arriving in the same burst now each trigger their own email; previously the second event overwrote the first.
 
 ## [2.1.1] - 2026-07-08

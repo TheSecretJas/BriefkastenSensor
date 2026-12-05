@@ -94,7 +94,7 @@ Das Gateway zuerst einrichten, damit es bereitsteht, sobald der Sender das erste
 - Ein Klick auf den Reset-Button wirkt erst beim nächsten Kontakt des Senders (maximal 2 h Verzögerung); das ist konstruktionsbedingt, da der Sender dazwischen tief schläft.
 - Konfigurationsänderungen im Portal (WLAN, SMTP, Empfänger) lösen einen Neustart des Gateways aus. Der AES-Schlüssel ist bewusst nur über eine erneute Provisionierung änderbar und muss dann auf BEIDEN Chips erneuert werden.
 - Ein Power-Cycle des Senders (Akku ab und wieder an) setzt beide Flags auf null.
-- Schlägt der E-Mail-Versand mit TLS-Fehlern fehl, zuerst prüfen, ob im Bootlog "Systemzeit gesetzt" erscheint (NTP braucht Internetzugang). Bleibt es bei Fehlern, könnte Google die Zertifikatskette gewechselt haben; dann `src/gateway/gts_root_r1.h` gemäß README aktualisieren.
+- Schlägt der E-Mail-Versand mit TLS-Fehlern fehl, zuerst prüfen, ob im Bootlog "Systemzeit gesetzt" erscheint (NTP braucht Internetzugang). Bleibt es bei Fehlern, könnte Google die Zertifikatskette gewechselt haben; dann `src/gateway/google_roots.h` gemäß README aktualisieren. Die genaue Fehlerursache von mbedtls steht im Versandprotokoll des Portals.
 - Upload schlägt fehl / Port nicht gefunden: anderes USB-Kabel testen, Download-Modus erzwingen (PRG halten, RST tippen, PRG loslassen), unter Windows Treiber prüfen. Wählt PlatformIO den falschen Port, diesen explizit angeben: `--upload-port COM5` (Windows) bzw. `--upload-port /dev/ttyUSB0` (Linux).
 - "Could not open COM5, the port doesn't exist" bzw. "Zugriff verweigert": meist hält ein anderes Programm (z. B. ein noch offener serieller Monitor oder Thonny) den Port belegt. Programm schließen und Upload wiederholen.
 

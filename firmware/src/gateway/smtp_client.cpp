@@ -7,7 +7,7 @@
 // ============================================================
 
 #include "smtp_client.h"
-#include "gts_root_r1.h"
+#include "google_roots.h"
 #include <WiFiClientSecure.h>
 #include <base64.h>
 #include "esp_task_wdt.h"
@@ -96,10 +96,10 @@ bool SmtpClient::dispatch(const std::vector<String>& targets,
         logEvent("SMTP Versuch " + String(attempt), "SMTP Try " + String(attempt));
 
         WiFiClientSecure tls;
-        // Server-Zertifikat wird gegen das Google-Root-Zertifikat
-        // GTS Root R1 geprueft. Voraussetzung: korrekte Systemzeit
+        // Server-Zertifikat wird gegen die Google-Roots (GTS R1/R3/R4,
+        // GlobalSign ECC R4) geprueft. Voraussetzung: korrekte Systemzeit
         // per NTP, sonst schlaegt die Gueltigkeitspruefung fehl.
-        tls.setCACert(GTS_ROOT_R1);
+        tls.setCACert(GOOGLE_ROOT_CAS);
         tls.setTimeout(SMTP_TIMEOUT_MS / 1000);
 
         MailAttempt rec;
@@ -115,7 +115,14 @@ bool SmtpClient::dispatch(const std::vector<String>& targets,
             esp_task_wdt_reset();
             step = "Verbindung";
             if (!tls.connect(host_.c_str(), port_)) {
+                // Genaue Ursache von mbedtls mitprotokollieren,
+                // z. B. Zertifikatspruefung, DNS oder Timeout
+                char tls_err[96] = {0};
+                int code = tls.lastError(tls_err, sizeof(tls_err));
                 err = "TLS-Verbindungsaufbau fehlgeschlagen";
+                if (code != 0) {
+                    err += " (" + String(code) + ": " + String(tls_err) + ")";
+                }
                 break;
             }
             step = "Begruessung";

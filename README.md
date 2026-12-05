@@ -112,7 +112,7 @@ Die Firmware ist als PlatformIO-Projekt mit drei Umgebungen organisiert:
   Versuche). Zustandsflags liegen
   im RTC-RAM; ein Power-Cycle setzt sie zurück.
 - `gateway`: LoRa-Empfang per Interrupt, E-Mail-Versand über Gmail
-  (Port 465, TLS mit Zertifikatsprüfung gegen GTS Root R1, NTP-Zeitsync),
+  (Port 465, TLS mit Zertifikatsprüfung gegen die Google-Roots, NTP-Zeitsync),
   OLED-Anzeige, Web-Portal mit mDNS, Task-Watchdog.
 - `provision`: liest die lokale `.env` beim Kompilieren ein und schreibt
   die Zugangsdaten einmalig in den NVS des jeweiligen Chips.
@@ -125,8 +125,10 @@ Pololu VL53L0X, mbedtls (AES, im ESP32-Framework enthalten).
 - Alle Funkpakete sind AES-128-CBC-verschlüsselt; der Schlüssel wird
   ausschließlich per `.env`-Provisionierung gesetzt und ist bewusst
   nicht über das Web-Portal änderbar.
-- Der SMTP-Versand prüft das Gmail-Zertifikat gegen das eingebettete
-  Google-Root-Zertifikat (gültig bis 2036).
+- Der SMTP-Versand prüft das Gmail-Zertifikat gegen die eingebetteten
+  Google-Root-Zertifikate (GTS Root R1, R3, R4 und GlobalSign ECC
+  Root CA R4, gültig bis 2036 bzw. 2038, siehe
+  `firmware/src/gateway/google_roots.h`).
 - Das Web-Portal ist per HTTP Basic Auth geschützt (PORTAL_PASS in der
   `.env`); gespeicherte Passwörter werden nie angezeigt.
 - Bekannte Einschränkung: das Funkprotokoll enthält keinen
