@@ -11,7 +11,6 @@
 #include <ESPmDNS.h>
 #include <time.h>
 #include <Update.h>
-#include "esp_attr.h"
 #include "esp_task_wdt.h"
 
 static const char* MDNS_HOSTNAME = "briefkastensensor";
@@ -31,40 +30,6 @@ static const size_t FW_ID_LEN = sizeof(FW_ID) - 1;
 // Build-Zeitpunkt als einfache Versionskennung im Portal
 static const char FW_BUILD[] = __DATE__ " " __TIME__;
 
-// ------------------------------------------------------------
-// Klimaverlauf als Ringpuffer im RTC-RAM. RTC_NOINIT_ATTR sorgt
-// dafuer, dass der Inhalt Software-Neustarts (WLAN-Ausfall,
-// Konfigurationsaenderung, Watchdog) uebersteht. Nach einem
-// Stromausfall ist der Speicher undefiniert, die Magic-Zahl und
-// die Grenzpruefung erkennen das und leeren den Puffer.
-// ------------------------------------------------------------
-// Nur bei Aenderung des Datenformats (ClimateSample/ClimateLog)
-// erhoehen, damit inkompatible alte Werte verworfen werden.
-static const uint32_t CLIMATE_LOG_MAGIC = 0xC11A7E01;
-
-struct ClimateLog {
-    uint32_t      magic;
-    uint16_t      head;   // naechste Schreibposition
-    uint16_t      count;  // Anzahl gueltiger Eintraege
-    ClimateSample samples[CLIMATE_LOG_LEN];
-};
-
-RTC_NOINIT_ATTR static ClimateLog climate_log;
-
-static void climateLogValidate() {
-    if (climate_log.magic != CLIMATE_LOG_MAGIC ||
-        climate_log.head >= CLIMATE_LOG_LEN ||
-        climate_log.count > CLIMATE_LOG_LEN) {
-        memset(&climate_log, 0, sizeof(climate_log));
-        climate_log.magic = CLIMATE_LOG_MAGIC;
-        Serial.println("Klimaverlauf: neuer leerer Puffer angelegt");
-    } else {
-        Serial.print("Klimaverlauf: ");
-        Serial.print(climate_log.count);
-        Serial.println(" Werte aus dem RTC-RAM uebernommen");
-    }
-}
-
 // Systemzeit nur nutzen, wenn NTP bereits eine plausible Zeit geliefert hat
 static bool clockValid(time_t& now) {
     now = time(nullptr);
@@ -72,7 +37,8 @@ static bool clockValid(time_t& now) {
 }
 
 // ------------------------------------------------------------
-// HTML-Oberflaeche: eine Seite, Status per JSON alle 5 Sekunden.
+// HTML-Oberflaeche: eine Seite mit drei Reitern (Uebersicht, Verlauf,
+// System), Status per JSON alle 5 Sekunden.
 // Umlaute als HTML-Entities, damit der Quelltext reines ASCII bleibt.
 // ------------------------------------------------------------
 static const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
@@ -82,62 +48,114 @@ static const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Briefkastensensor</title>
 <style>
- body{font-family:sans-serif;max-width:520px;margin:20px auto;padding:0 12px;background:#f4f4f4;color:#222}
- h1{font-size:1.3em}h2{font-size:1.05em;margin-top:24px}
+ body{font-family:sans-serif;max-width:560px;margin:16px auto;padding:0 12px;background:#f4f4f4;color:#222}
+ h1{font-size:1.25em;margin:4px 0 12px}h2{font-size:1.05em;margin:0 0 8px}
+ .tabs{display:flex;gap:6px;margin-bottom:12px}
+ .tabs button{flex:1;background:#dfe5ec;color:#2b4a6b;font-weight:bold}
+ .tabs button.on{background:#2b6cb0;color:#fff}
  .card{background:#fff;border-radius:8px;padding:14px;margin-bottom:12px;box-shadow:0 1px 3px rgba(0,0,0,.15)}
  .row{display:flex;justify-content:space-between;padding:3px 0}
  .val{font-weight:bold}
+ .big{display:flex;gap:10px;margin-bottom:8px}
+ .big div{flex:1;background:#f6f8fa;border-radius:6px;padding:8px;text-align:center}
+ .big b{display:block;font-size:1.4em;margin-top:2px}
+ .big span{font-size:.8em;color:#666}
  .ok{color:#1a7f37}.warn{color:#b35c00}.err{color:#c00}
  button{background:#2b6cb0;color:#fff;border:none;border-radius:6px;padding:9px 14px;font-size:1em;cursor:pointer}
  button:disabled{background:#999}
  input{width:100%;box-sizing:border-box;padding:7px;margin:3px 0 10px;border:1px solid #bbb;border-radius:5px}
  label{font-size:.9em;color:#555}
+ .pair{display:flex;gap:10px}.pair>div{flex:1}
  .note{font-size:.8em;color:#777}
- .chart{width:100%;height:auto;display:block;margin:2px 0 10px}
+ .hint{font-size:.85em;color:#c00}
+ .chart{width:100%;height:auto;display:block;margin:2px 0 8px}
+ .chart text{font-size:11px;fill:#777}
+ .lg{font-size:.85em;color:#555;margin:6px 0 2px}
+ .lg i{display:inline-block;width:12px;height:3px;vertical-align:middle;margin:0 4px 0 10px}
  .log{width:100%;border-collapse:collapse;font-size:.85em;margin:8px 0 12px}
  .log td,.log th{border-bottom:1px solid #eee;padding:4px 3px;text-align:left;vertical-align:top}
- .chart text{font-size:11px;fill:#777}
+ .log td.n,.log th.n{text-align:right}
+ .pane{display:none}.pane.on{display:block}
 </style>
 </head>
 <body>
-<h1>Briefkastensensor Gateway</h1>
+<h1>Briefkastensensor</h1>
+<div class="tabs">
+ <button id="t-uebersicht" onclick="tab('uebersicht')">&Uuml;bersicht</button>
+ <button id="t-verlauf" onclick="tab('verlauf')">Verlauf</button>
+ <button id="t-system" onclick="tab('system')">System</button>
+</div>
 
+<!-- ===================== Uebersicht ===================== -->
+<div class="pane" id="p-uebersicht">
 <div class="card">
- <h2 style="margin-top:0">Sendemodul</h2>
- <div class="row"><span>Briefkasten</span><span class="val" id="mail">-</span></div>
- <div class="row"><span>Akku-Warnflag</span><span class="val" id="batt">-</span></div>
+ <h2>Briefkasten</h2>
+ <div class="big">
+  <div><span>Post</span><b id="mail">-</b></div>
+  <div><span>Akku</span><b id="batt">-</b></div>
+ </div>
  <div class="row"><span>Akkuspannung</span><span class="val" id="volt">-</span></div>
  <div class="row"><span>Distanz</span><span class="val" id="dist">-</span></div>
  <div class="row"><span>Letzter Kontakt</span><span class="val" id="seen">-</span></div>
- <button id="btnReset" onclick="doReset()">Sender-Flags zur&uuml;cksetzen</button>
- <p class="note">Der Befehl wird im n&auml;chsten Empfangsfenster des Senders
- zugestellt (Sender meldet sich alle zwei Stunden).</p>
+ <button id="btnReset" onclick="doReset()" style="margin-top:8px">Sender-Flags zur&uuml;cksetzen</button>
+ <p class="note">Der Befehl wird beim n&auml;chsten Kontakt des Senders
+ zugestellt (alle zwei Stunden).</p>
 </div>
 
 <div class="card">
- <h2 style="margin-top:0">Gateway</h2>
- <div class="row"><span>Temperatur</span><span class="val" id="temp">-</span></div>
- <div class="row"><span>Luftfeuchte</span><span class="val" id="hum">-</span></div>
- <div class="row"><span>Status</span><span class="val" id="status">-</span></div>
+ <h2>Raumklima</h2>
+ <div class="big">
+  <div><span>Temperatur</span><b id="temp">-</b></div>
+  <div><span>Luftfeuchte</span><b id="hum">-</b></div>
+ </div>
+ <div class="row"><span>Temperatur 24 h</span><span class="note" id="tRange"></span></div>
+ <svg id="chT" class="chart" viewBox="0 0 500 160"></svg>
+ <div class="row"><span>Luftfeuchte 24 h</span><span class="note" id="hRange"></span></div>
+ <svg id="chH" class="chart" viewBox="0 0 500 160"></svg>
+</div>
+</div>
+
+<!-- ===================== Verlauf ===================== -->
+<div class="pane" id="p-verlauf">
+<div class="card">
+ <h2>Innen und au&szlig;en (24 h)</h2>
+ <div class="big">
+  <div><span>Innen</span><b id="vIn">-</b></div>
+  <div><span>Au&szlig;en</span><b id="vOut">-</b></div>
+  <div><span>Differenz</span><b id="vDiff">-</b></div>
+ </div>
+ <p class="hint" id="geoHint"></p>
+ <div class="lg"><i style="background:#c0392b"></i>Innen<i style="background:#2b6cb0"></i>Au&szlig;en</div>
+ <svg id="chIO" class="chart" viewBox="0 0 500 170"></svg>
+ <div class="lg"><i style="background:#7d3c98"></i>Differenz innen &minus; au&szlig;en</div>
+ <svg id="chD" class="chart" viewBox="0 0 500 140"></svg>
 </div>
 
 <div class="card">
- <h2 style="margin-top:0">Verlauf (24 h)</h2>
- <div class="row"><span>Temperatur</span><span class="note" id="tRange"></span></div>
- <svg id="chT" class="chart" viewBox="0 0 500 170"></svg>
- <div class="row"><span>Luftfeuchte</span><span class="note" id="hRange"></span></div>
- <svg id="chH" class="chart" viewBox="0 0 500 170"></svg>
- <p class="note">Ein Messwert alle 5 Minuten. Der Verlauf &uuml;bersteht
- Neustarts des Gateways, nicht aber einen Stromausfall.</p>
+ <h2>Langzeit (Tageswerte)</h2>
+ <div class="lg"><i style="background:#c0392b"></i>&Oslash; innen<i style="background:#2b6cb0"></i>&Oslash; au&szlig;en</div>
+ <svg id="chDays" class="chart" viewBox="0 0 500 170"></svg>
+ <div class="lg">Heizgradstunden pro Monat</div>
+ <svg id="chKh" class="chart" viewBox="0 0 500 150"></svg>
+ <table class="log" id="monTable"></table>
+ <p class="note">Heizgradstunden = Summe der Differenz innen minus au&szlig;en
+ &uuml;ber die Zeit (Kelvinstunden). Sie sind ungef&auml;hr proportional zum
+ W&auml;rmeverlust und machen kalte und milde Monate vergleichbar. &bdquo;Abdeckung&ldquo;
+ zeigt, wie viel des Monats aufgezeichnet wurde; L&uuml;cken senken die Summe.
+ Tageswerte werden um Mitternacht gespeichert und &uuml;berstehen Stromausf&auml;lle.</p>
+ <p class="note">Au&szlig;entemperatur: <a href="https://open-meteo.com/">Open-Meteo.com</a> (CC BY 4.0)</p>
+</div>
 </div>
 
+<!-- ===================== System ===================== -->
+<div class="pane" id="p-system">
 <div class="card">
- <h2 style="margin-top:0">E-Mail-Versand</h2>
+ <h2>E-Mail-Versand</h2>
  <div class="row"><span>Letzter Versand</span><span class="val" id="mlState">-</span></div>
  <div class="row"><span>Betreff</span><span id="mlSubj">-</span></div>
  <div class="row"><span>Zeitpunkt</span><span id="mlTime">-</span></div>
  <table class="log" id="mlTable"></table>
- <p class="note" id="mlHint" style="color:#c00"></p>
+ <p class="hint" id="mlHint"></p>
  <button id="btnTest" onclick="doTest()">Testmail senden</button>
  <p class="note">Der Versand blockiert das Gateway f&uuml;r einige Sekunden.
  Eine in dieser Zeit eintreffende Meldung des Senders wird durch den
@@ -145,20 +163,26 @@ static const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
 </div>
 
 <div class="card">
- <h2 style="margin-top:0">Firmware-Update</h2>
- <div class="row"><span>Installierte Version</span><span class="val" id="fw">-</span></div>
+ <h2>Gateway</h2>
+ <div class="row"><span>Status</span><span class="val" id="status">-</span></div>
+ <div class="row"><span>Laufzeit seit Neustart</span><span class="val" id="uptime">-</span></div>
+ <div class="row"><span>Wetterabfrage</span><span class="val" id="wx">-</span></div>
+ <div class="row"><span>Firmware (Build)</span><span class="val" id="fw">-</span></div>
+</div>
+
+<div class="card">
+ <h2>Firmware-Update</h2>
  <input type="file" id="fwFile" accept=".bin">
  <button id="btnOta" onclick="doOta()">Firmware hochladen</button>
  <progress id="otaProg" max="100" value="0" style="width:100%;margin-top:10px;display:none"></progress>
  <p class="note" id="otaMsg">Nur die Gateway-Firmware hochladen
  (<code>.pio/build/gateway/firmware.bin</code> bzw.
  <code>briefkastensensor-gateway-*.bin</code> aus dem Release). Das Gateway
- pr&uuml;ft die Datei, schreibt sie in die zweite App-Partition und startet
- danach neu. W&auml;hrend des Uploads werden keine Funkpakete verarbeitet.</p>
+ pr&uuml;ft die Datei und startet danach neu.</p>
 </div>
 
 <div class="card">
- <h2 style="margin-top:0">Konfiguration</h2>
+ <h2>Konfiguration</h2>
  <form onsubmit="saveConfig(event)">
   <label>WLAN SSID</label>
   <input name="wifi_ssid" id="wifi_ssid">
@@ -170,165 +194,232 @@ static const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
   <input name="smtp_pass" type="password" autocomplete="new-password">
   <label>Empf&auml;nger (kommagetrennt)</label>
   <input name="recipients" id="recipients">
+  <div class="pair">
+   <div><label>Breitengrad</label><input name="geo_lat" id="geo_lat" placeholder="z. B. 50.1109"></div>
+   <div><label>L&auml;ngengrad</label><input name="geo_lon" id="geo_lon" placeholder="z. B. 8.6821"></div>
+  </div>
+  <p class="note" style="margin-top:-6px">Standort f&uuml;r die Au&szlig;entemperatur,
+  z. B. per Rechtsklick in Google Maps.</p>
   <label>Portal-Passwort f&uuml;r Konfiguration und Firmware (leer = unver&auml;ndert)</label>
   <input name="portal_pass" type="password" autocomplete="new-password">
-  <p class="note" id="pwHint"></p>
+  <p class="hint" id="pwHint"></p>
   <button type="submit">Speichern und Neustart</button>
   <p class="note">Speichern erfordert das Portal-Passwort (Benutzer: admin).
- Der AES-Schl&uuml;ssel ist aus Sicherheitsgr&uuml;nden nur
-  &uuml;ber die .env Provisionierung &auml;nderbar.</p>
+  Der AES-Schl&uuml;ssel ist nur &uuml;ber die .env Provisionierung &auml;nderbar.</p>
  </form>
+</div>
 </div>
 
 <script>
-function fmtSeen(s){
+const $=id=>document.getElementById(id);
+const DEG="\u00B0C";
+let cur="uebersicht";
+function tab(n){
+ cur=n;
+ for(const k of ["uebersicht","verlauf","system"]){
+  $('p-'+k).classList.toggle('on',k==n);$('t-'+k).classList.toggle('on',k==n);
+ }
+ if(location.hash!="#"+n)history.replaceState(null,"","#"+n);
+ if(n=="verlauf")loadDays();
+ if(n=="system")loadMailLog();
+}
+function fmtDur(s){
  if(s<0)return "noch kein Kontakt";
  if(s<120)return s+" s";
  if(s<7200)return Math.round(s/60)+" min";
- return (s/3600).toFixed(1)+" h";
+ if(s<172800)return (s/3600).toFixed(1)+" h";
+ return (s/86400).toFixed(1)+" Tage";
 }
+function f1(v){return v==null?"-":v.toFixed(1);}
+let outNow=null;
 async function poll(){
  try{
-  const r=await fetch('/api/status');
-  const d=await r.json();
-  const mail=document.getElementById('mail');
-  mail.textContent=d.valid?(d.mail?"POST EINGEWORFEN":"leer"):"-";
-  mail.className="val "+(d.mail?"warn":"ok");
-  const batt=document.getElementById('batt');
-  batt.textContent=d.valid?(d.batt?"AKKU NIEDRIG":"in Ordnung"):"-";
-  batt.className="val "+(d.batt?"err":"ok");
-  document.getElementById('volt').textContent=d.valid?d.voltage.toFixed(2)+" V":"-";
-  document.getElementById('dist').textContent=d.valid?d.distance+" mm":"-";
-  document.getElementById('seen').textContent=fmtSeen(d.last_seen_s);
-  document.getElementById('temp').textContent=d.climate_ok?d.temp.toFixed(1)+" \u00B0C":"-";
-  document.getElementById('hum').textContent=d.climate_ok?d.hum.toFixed(1)+" %":"-";
-  document.getElementById('status').textContent=d.status;
-  document.getElementById('fw').textContent=d.fw;
-  document.getElementById('pwHint').textContent=d.pw_set?"":
-   "Noch kein Portal-Passwort gesetzt: Konfiguration und Firmware sind f\u00FCr alle im WLAN \u00E4nderbar. Hier ein Passwort eintragen und speichern.";
-  const b=document.getElementById('btnReset');
+  const d=await (await fetch('/api/status')).json();
+  const mail=$('mail');
+  mail.textContent=d.valid?(d.mail?"EINGEWORFEN":"leer"):"-";
+  mail.className=d.valid?(d.mail?"warn":"ok"):"";
+  const batt=$('batt');
+  batt.textContent=d.valid?(d.batt?"NIEDRIG":"OK"):"-";
+  batt.className=d.valid?(d.batt?"err":"ok"):"";
+  $('volt').textContent=d.valid?d.voltage.toFixed(2)+" V":"-";
+  $('dist').textContent=d.valid?d.distance+" mm":"-";
+  $('seen').textContent=fmtDur(d.last_seen_s);
+  $('temp').textContent=d.climate_ok?d.temp.toFixed(1)+" "+DEG:"-";
+  $('hum').textContent=d.climate_ok?d.hum.toFixed(1)+" %":"-";
+  outNow=d.out_ok?d.out_temp:null;
+  $('vIn').textContent=d.climate_ok?d.temp.toFixed(1)+" "+DEG:"-";
+  $('vOut').textContent=d.out_ok?d.out_temp.toFixed(1)+" "+DEG:"-";
+  $('vDiff').textContent=(d.climate_ok&&d.out_ok)?(d.temp-d.out_temp).toFixed(1)+" K":"-";
+  $('geoHint').textContent=d.geo_set?(d.out_ok?"":"Au\u00DFentemperatur derzeit nicht verf\u00FCgbar: "+d.out_err):
+   "Kein Standort konfiguriert. Unter System \u2192 Konfiguration Breiten- und L\u00E4ngengrad eintragen.";
+  $('status').textContent=d.status;
+  $('uptime').textContent=fmtDur(d.uptime_s);
+  $('wx').textContent=!d.geo_set?"kein Standort":(d.out_ok?"OK, vor "+fmtDur(d.out_age_s):(d.out_err||"keine Daten"));
+  $('wx').className="val "+(d.geo_set&&!d.out_ok?"err":"");
+  $('fw').textContent=d.fw;
+  $('pwHint').textContent=d.pw_set?"":
+   "Noch kein Portal-Passwort gesetzt: Konfiguration und Firmware sind f\u00FCr alle im WLAN \u00E4nderbar.";
+  const b=$('btnReset');
   b.disabled=d.reset_pending;
   b.textContent=d.reset_pending?"Reset wartet auf Sender...":"Sender-Flags zur\u00FCcksetzen";
  }catch(e){}
 }
-async function doReset(){
- await fetch('/api/reset',{method:'POST'});
- poll();
-}
-// Vor schreibenden Aktionen anmelden: ein kleiner geschuetzter Request
-// loest den Login-Dialog des Browsers aus, bevor Daten gesendet werden
-async function ensureAuth(){
- try{
-  const r=await fetch('/api/auth');
-  if(r.ok)return true;
- }catch(e){}
- alert("Anmeldung fehlgeschlagen. Benutzer: admin, Passwort: Portal-Passwort.");
- return false;
-}
-async function saveConfig(ev){
- ev.preventDefault();
- if(!await ensureAuth())return;
- const fd=new FormData(ev.target);
- const r=await fetch('/api/config',{method:'POST',body:new URLSearchParams(fd)});
- alert(await r.text());
-}
-async function loadConfig(){
- try{
-  const r=await fetch('/api/config');
-  const d=await r.json();
-  document.getElementById('wifi_ssid').value=d.wifi_ssid;
-  document.getElementById('smtp_user').value=d.smtp_user;
-  document.getElementById('recipients').value=d.recipients;
- }catch(e){}
-}
-// Liniendiagramm als SVG: d = [[ms,wert],...], x-Achse letzte 24 h
-function drawChart(id,d,color,unit){
- const svg=document.getElementById(id);
- const W=500,H=170,L=38,R=8,T=8,B=22;
- const now=Date.now(),x0=now-864e5;
- let s='';
- if(d.length<2){
-  svg.innerHTML='<text x="250" y="85" text-anchor="middle">noch zu wenig Messwerte</text>';
-  return;
+async function doReset(){await fetch('/api/reset',{method:'POST'});poll();}
+
+// ---------- Diagramme ----------
+// series: [{d:[[x,y],...],c:Farbe}], o: {x0,x1,gap,ticks:[[x,label]],zero,dots,h}
+function drawChart(id,series,o){
+ const svg=$(id),W=500,H=o.h||170,L=38,R=8,T=8,B=22;
+ const pts=[];
+ for(const s of series)for(const p of s.d)if(p[1]!=null&&p[0]>=o.x0&&p[0]<=o.x1)pts.push(p[1]);
+ if(pts.length<(o.min||2)){
+  svg.innerHTML='<text x="250" y="'+(H/2)+'" text-anchor="middle">'+(o.empty||"noch zu wenig Messwerte")+'</text>';return;
  }
- let lo=Math.min(...d.map(p=>p[1])),hi=Math.max(...d.map(p=>p[1]));
+ let lo=Math.min(...pts),hi=Math.max(...pts);
+ if(o.zero){lo=Math.min(lo,0);hi=Math.max(hi,0);}
  const span=Math.max(hi-lo,2);
- const step=[0.5,1,2,5,10,20].find(v=>span/v<=5)||20;
+ const step=[0.5,1,2,5,10,20,50].find(v=>span/v<=5)||50;
  lo=Math.floor((lo-span*.05)/step)*step;hi=Math.ceil((hi+span*.05)/step)*step;
- const X=t=>L+(t-x0)/864e5*(W-L-R);
+ const X=t=>L+(t-o.x0)/(o.x1-o.x0)*(W-L-R);
  const Y=v=>T+(hi-v)/(hi-lo)*(H-T-B);
+ let s='';
  for(let v=lo;v<=hi+1e-9;v+=step){
-  s+='<line x1="'+L+'" x2="'+(W-R)+'" y1="'+Y(v)+'" y2="'+Y(v)+'" stroke="#e3e3e3"/>';
+  s+='<line x1="'+L+'" x2="'+(W-R)+'" y1="'+Y(v)+'" y2="'+Y(v)+'" stroke="'+(o.zero&&Math.abs(v)<1e-9?'#999':'#e3e3e3')+'"/>';
   s+='<text x="'+(L-4)+'" y="'+(Y(v)+4)+'" text-anchor="end">'+(+v.toFixed(1))+'</text>';
  }
- // Stundenmarken alle 3 Stunden zur vollen Stunde (Ortszeit des Browsers)
- const h=new Date(x0);h.setMinutes(0,0,0);
- for(let t=h.getTime()+36e5;t<now;t+=36e5){
-  const hr=new Date(t).getHours();
-  if(hr%3)continue;
-  s+='<line x1="'+X(t)+'" x2="'+X(t)+'" y1="'+T+'" y2="'+(H-B)+'" stroke="#eee"/>';
-  s+='<text x="'+X(t)+'" y="'+(H-6)+'" text-anchor="middle">'+hr+':00</text>';
+ for(const t of o.ticks){
+  s+='<line x1="'+X(t[0])+'" x2="'+X(t[0])+'" y1="'+T+'" y2="'+(H-B)+'" stroke="#eee"/>';
+  s+='<text x="'+X(t[0])+'" y="'+(H-6)+'" text-anchor="middle">'+t[1]+'</text>';
  }
- // Linie, bei Luecken ueber 15 min neu ansetzen (Gateway war aus)
- let path='',prev=null;
- for(const p of d){
-  if(p[0]<x0)continue;
-  path+=(prev===null||p[0]-prev>9e5?'M':'L')+X(p[0]).toFixed(1)+' '+Y(p[1]).toFixed(1);
-  prev=p[0];
+ for(const ser of series){
+  let path='',prev=null;
+  for(const p of ser.d){
+   if(p[1]==null||p[0]<o.x0||p[0]>o.x1){prev=null;continue;}
+   path+=(prev===null||p[0]-prev>o.gap?'M':'L')+X(p[0]).toFixed(1)+' '+Y(p[1]).toFixed(1);
+   prev=p[0];
+   if(o.dots)s+='<circle cx="'+X(p[0]).toFixed(1)+'" cy="'+Y(p[1]).toFixed(1)+'" r="2" fill="'+ser.c+'"/>';
+  }
+  s+='<path d="'+path+'" fill="none" stroke="'+ser.c+'" stroke-width="2" stroke-linejoin="round"/>';
  }
- s+='<path d="'+path+'" fill="none" stroke="'+color+'" stroke-width="2" stroke-linejoin="round"/>';
  svg.innerHTML=s;
 }
+function drawBars(id,items,color){
+ const svg=$(id),W=500,H=150,L=38,R=8,T=8,B=22;
+ if(!items.length){svg.innerHTML='<text x="250" y="75" text-anchor="middle">noch keine Tageswerte</text>';return;}
+ const max=Math.max(...items.map(i=>i.v),1);
+ const step=[10,20,50,100,200,500,1000,2000,5000].find(v=>max/v<=5)||10000;
+ const hi=Math.ceil(max/step)*step;
+ const Y=v=>T+(hi-v)/hi*(H-T-B);
+ let s='';
+ for(let v=0;v<=hi;v+=step){
+  s+='<line x1="'+L+'" x2="'+(W-R)+'" y1="'+Y(v)+'" y2="'+Y(v)+'" stroke="#e3e3e3"/>';
+  s+='<text x="'+(L-4)+'" y="'+(Y(v)+4)+'" text-anchor="end">'+v+'</text>';
+ }
+ const bw=(W-L-R)/items.length;
+ items.forEach((it,i)=>{
+  const x=L+i*bw+bw*.15,w=bw*.7;
+  s+='<rect x="'+x.toFixed(1)+'" y="'+Y(it.v).toFixed(1)+'" width="'+w.toFixed(1)+'" height="'+(Y(0)-Y(it.v)).toFixed(1)+'" fill="'+color+'" opacity="'+(it.partial?0.5:1)+'"/>';
+  s+='<text x="'+(x+w/2).toFixed(1)+'" y="'+(H-6)+'" text-anchor="middle">'+it.label+'</text>';
+ });
+ svg.innerHTML=s;
+}
+function hourTicks(x0,x1){
+ const t=[],h=new Date(x0);h.setMinutes(0,0,0);
+ for(let x=h.getTime()+36e5;x<x1;x+=36e5){const hr=new Date(x).getHours();if(hr%3==0)t.push([x,hr+":00"]);}
+ return t;
+}
 function rangeText(d,unit){
- if(!d.length)return "";
- const v=d.map(p=>p[1]);
+ const v=d.map(p=>p[1]).filter(x=>x!=null);
+ if(!v.length)return "";
  return "min "+Math.min(...v).toFixed(1)+" / max "+Math.max(...v).toFixed(1)+" "+unit;
 }
 async function loadHistory(){
  try{
-  const r=await fetch('/api/history');
-  const j=await r.json();
-  // Zeitbasis des Gateways auf die Browseruhr umrechnen
+  const j=await (await fetch('/api/history')).json();
   const off=Date.now()-j.now*1000;
-  const t=j.s.map(e=>[e[0]*1000+off,e[1]/10]);
-  const h=j.s.map(e=>[e[0]*1000+off,e[2]/10]);
-  drawChart('chT',t,'#c0392b');
-  drawChart('chH',h,'#2b6cb0');
-  document.getElementById('tRange').textContent=rangeText(t,"\u00B0C");
-  document.getElementById('hRange').textContent=rangeText(h,"%");
+  const x1=Date.now(),x0=x1-864e5,o={x0,x1,gap:9e5,ticks:hourTicks(x0,x1)};
+  const ti=j.s.map(e=>[e[0]*1000+off,e[1]/10]);
+  const hu=j.s.map(e=>[e[0]*1000+off,e[2]/10]);
+  const ou=j.s.map(e=>[e[0]*1000+off,e[3]==null?null:e[3]/10]);
+  const di=j.s.map(e=>[e[0]*1000+off,e[3]==null?null:(e[1]-e[3])/10]);
+  drawChart('chT',[{d:ti,c:'#c0392b'}],{...o,h:160});
+  drawChart('chH',[{d:hu,c:'#17a589'}],{...o,h:160});
+  $('tRange').textContent=rangeText(ti,DEG);
+  $('hRange').textContent=rangeText(hu,"%");
+  drawChart('chIO',[{d:ti,c:'#c0392b'},{d:ou,c:'#2b6cb0'}],o);
+  drawChart('chD',[{d:di,c:'#7d3c98'}],{...o,h:140,zero:true,empty:"noch keine Au\u00DFenwerte"});
  }catch(e){}
 }
-function esc(t){return String(t).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
-function fmtTs(ts,off){
- if(!ts)return "ohne Uhrzeit";
- return new Date(ts*1000+off).toLocaleString('de-DE');
+// Tag (seit 01.01.2020) -> Datum, in UTC gerechnet, damit kein Zeitzonenversatz entsteht
+const D0=Date.UTC(2020,0,1);
+const dayMs=d=>D0+d*864e5;
+const MON=["Jan","Feb","M\u00E4r","Apr","Mai","Jun","Jul","Aug","Sep","Okt","Nov","Dez"];
+async function loadDays(){
+ try{
+  const j=await (await fetch('/api/days')).json();
+  const rows=j.d.slice();
+  if(j.today)rows.push(j.today.concat([1]));
+  const x1=rows.length?dayMs(rows[rows.length-1][0]):Date.now();
+  const x0=Math.min(rows.length?dayMs(rows[0][0]):x1,x1-13*864e5);
+  const ticks=[];
+  if(x1-x0<=45*864e5){
+   for(let x=x0;x<=x1;x+=7*864e5){const dt=new Date(x);ticks.push([x,dt.getUTCDate()+"."+(dt.getUTCMonth()+1)+"."]);}
+  }else{
+   const dt=new Date(x0);let m=Date.UTC(dt.getUTCFullYear(),dt.getUTCMonth()+1,1);
+   while(m<=x1){ticks.push([m,MON[new Date(m).getUTCMonth()]]);const n=new Date(m);m=Date.UTC(n.getUTCFullYear(),n.getUTCMonth()+1,1);}
+  }
+  drawChart('chDays',[
+   {d:rows.map(r=>[dayMs(r[0]),r[1]/10]),c:'#c0392b'},
+   {d:rows.map(r=>[dayMs(r[0]),r[2]==null?null:r[2]/10]),c:'#2b6cb0'}],
+   {x0,x1,gap:1.5*864e5,ticks,dots:true,min:1,empty:"noch keine Tageswerte"});
+  // Monate zusammenfassen
+  const mon={};
+  for(const r of rows){
+   const dt=new Date(dayMs(r[0]));
+   const k=dt.getUTCFullYear()*100+dt.getUTCMonth();
+   const m=mon[k]||(mon[k]={y:dt.getUTCFullYear(),m:dt.getUTCMonth(),kh:0,si:0,so:0,no:0,n:0,cov:0,partial:false});
+   m.kh+=r[3]/10;m.si+=r[1]/10;m.n++;m.cov+=r[4];
+   if(r[2]!=null){m.so+=r[2]/10;m.no++;}
+   if(r[5])m.partial=true;
+  }
+  const keys=Object.keys(mon).sort().slice(-12);
+  drawBars('chKh',keys.map(k=>({label:MON[mon[k].m],v:mon[k].kh,partial:mon[k].partial})),'#7d3c98');
+  let h='<tr><th>Monat</th><th class="n">&Oslash; innen</th><th class="n">&Oslash; au&szlig;en</th><th class="n">Kh</th><th class="n">Abdeckung</th></tr>';
+  for(const k of keys.slice().reverse()){
+   const m=mon[k],days=new Date(Date.UTC(m.y,m.m+1,0)).getUTCDate();
+   h+='<tr><td>'+MON[m.m]+' '+m.y+(m.partial?' (lfd.)':'')+'</td><td class="n">'+(m.si/m.n).toFixed(1)+
+      '</td><td class="n">'+(m.no?(m.so/m.no).toFixed(1):'-')+'</td><td class="n">'+Math.round(m.kh)+
+      '</td><td class="n">'+Math.round(m.cov/days)+' %</td></tr>';
+  }
+  $('monTable').innerHTML=keys.length?h:"";
+ }catch(e){}
 }
+
+// ---------- E-Mail ----------
+function esc(t){return String(t).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
 async function loadMailLog(){
  try{
-  const r=await fetch('/api/maillog');
-  const d=await r.json();
+  const d=await (await fetch('/api/maillog')).json();
   const off=d.now?Date.now()-d.now*1000:0;
-  const bt=document.getElementById('btnTest');
+  const bt=$('btnTest');
   bt.disabled=d.test_pending;
   bt.textContent=d.test_pending?"Testmail wird gesendet...":"Testmail senden";
-  const st=document.getElementById('mlState');
-  if(!d.valid){st.textContent="noch kein Versand";st.className="val";
-   document.getElementById('mlTable').innerHTML="";return;}
+  const st=$('mlState');
+  if(!d.valid){st.textContent="noch kein Versand";st.className="val";$('mlTable').innerHTML="";$('mlHint').textContent="";return;}
   st.textContent=(d.ok?"erfolgreich":"FEHLGESCHLAGEN")+" ("+d.source+")";
   st.className="val "+(d.ok?"ok":"err");
-  document.getElementById('mlSubj').textContent=d.subject+" an "+d.recipients+" Empf.";
-  document.getElementById('mlTime').textContent=fmtTs(d.ts,off);
+  $('mlSubj').textContent=d.subject+" an "+d.recipients+" Empf.";
+  $('mlTime').textContent=d.ts?new Date(d.ts*1000+off).toLocaleString('de-DE'):"ohne Uhrzeit";
   let h='<tr><th>#</th><th>Uhrzeit</th><th>Dauer</th><th>Ergebnis</th></tr>';
   for(const a of d.attempts){
    h+='<tr><td>'+a.nr+'</td><td>'+(a.ts?new Date(a.ts*1000+off).toLocaleTimeString('de-DE'):'-')+
       '</td><td>'+(a.dur_ms/1000).toFixed(1)+' s</td><td class="'+(a.ok?'ok':'err')+'">'+
       (a.ok?'OK':esc(a.err))+'</td></tr>';
   }
-  document.getElementById('mlTable').innerHTML=h;
-  // Hinweis bei fehlgeschlagener Zertifikatspruefung
+  $('mlTable').innerHTML=h;
   const tlsFail=!d.ok&&d.attempts.some(a=>/-9984|X509|verif/i.test(a.err));
-  document.getElementById('mlHint').textContent=tlsFail?
-   "Die Zertifikatspr\u00FCfung von smtp.gmail.com ist fehlgeschlagen. Vermutlich hat Google die Zertifikatskette ge\u00E4ndert: google_roots.h aktualisieren und neue Firmware \u00FCber das Firmware-Update einspielen.":"";
+  $('mlHint').textContent=tlsFail?
+   "Die Zertifikatspr\u00FCfung von smtp.gmail.com ist fehlgeschlagen. Vermutlich hat Google die Zertifikatskette ge\u00E4ndert: google_roots.h aktualisieren und neue Firmware einspielen.":"";
  }catch(e){}
 }
 async function doTest(){
@@ -337,35 +428,57 @@ async function doTest(){
  if(!r.ok)alert(await r.text());
  loadMailLog();
 }
-let otaBusy=false;
+
+// ---------- Konfiguration und Firmware ----------
+// Vor schreibenden Aktionen anmelden: ein kleiner geschuetzter Request
+// loest den Login-Dialog des Browsers aus, bevor Daten gesendet werden
+async function ensureAuth(){
+ try{if((await fetch('/api/auth')).ok)return true;}catch(e){}
+ alert("Anmeldung fehlgeschlagen. Benutzer: admin, Passwort: Portal-Passwort.");
+ return false;
+}
+async function saveConfig(ev){
+ ev.preventDefault();
+ if(!await ensureAuth())return;
+ const r=await fetch('/api/config',{method:'POST',body:new URLSearchParams(new FormData(ev.target))});
+ alert(await r.text());
+}
+async function loadConfig(){
+ try{
+  const d=await (await fetch('/api/config')).json();
+  for(const k of ["wifi_ssid","smtp_user","recipients","geo_lat","geo_lon"])$(k).value=d[k]||"";
+ }catch(e){}
+}
 async function doOta(){
- const f=document.getElementById('fwFile').files[0];
- const msg=document.getElementById('otaMsg');
+ const f=$('fwFile').files[0],msg=$('otaMsg');
  if(!f){alert("Bitte zuerst eine .bin-Datei ausw\u00E4hlen.");return;}
  if(!await ensureAuth())return;
  if(!confirm("Firmware \""+f.name+"\" ("+(f.size/1024).toFixed(0)+" kB) auf das Gateway spielen?"))return;
- const prog=document.getElementById('otaProg');
- const btn=document.getElementById('btnOta');
- otaBusy=true;btn.disabled=true;prog.style.display="block";prog.value=0;
+ const prog=$('otaProg'),btn=$('btnOta');
+ btn.disabled=true;prog.style.display="block";prog.value=0;
  msg.textContent="Upload l\u00E4uft...";
  const fd=new FormData();fd.append('firmware',f,f.name);
  const x=new XMLHttpRequest();
  x.open('POST','/api/ota');
  x.upload.onprogress=e=>{if(e.lengthComputable)prog.value=e.loaded/e.total*100;};
  x.onload=()=>{
-  if(x.status==200){
-   prog.value=100;
-   msg.textContent=x.responseText+" Die Seite l\u00E4dt in 15 Sekunden neu.";
-   setTimeout(()=>location.reload(),15000);
-  }else{
-   msg.textContent="Fehler: "+x.responseText;otaBusy=false;btn.disabled=false;
-  }
+  if(x.status==200){prog.value=100;msg.textContent=x.responseText+" Die Seite l\u00E4dt in 15 Sekunden neu.";setTimeout(()=>location.reload(),15000);}
+  else{msg.textContent="Fehler: "+x.responseText;btn.disabled=false;}
  };
- x.onerror=()=>{msg.textContent="Verbindung w\u00E4hrend des Uploads abgebrochen.";otaBusy=false;btn.disabled=false;};
+ x.onerror=()=>{msg.textContent="Verbindung w\u00E4hrend des Uploads abgebrochen.";btn.disabled=false;};
  x.send(fd);
 }
-poll();loadConfig();loadHistory();loadMailLog();
-setInterval(poll,5000);setInterval(loadHistory,60000);setInterval(loadMailLog,5000);
+
+function tabFromHash(){
+ const n=(location.hash||"").slice(1);
+ tab(["uebersicht","verlauf","system"].includes(n)?n:"uebersicht");
+}
+window.addEventListener("hashchange",tabFromHash);
+tabFromHash();
+poll();loadHistory();loadConfig();
+setInterval(poll,5000);setInterval(loadHistory,60000);
+setInterval(()=>{if(cur=="system")loadMailLog();},5000);
+setInterval(()=>{if(cur=="verlauf")loadDays();},600000);
 </script>
 </body>
 </html>)HTML";
@@ -399,6 +512,7 @@ bool WebPortal::begin(NvsConfig* cfg, const String& password) {
     server_.on("/api/config", HTTP_GET,  [this]() { handleApiConfig(); });
     server_.on("/api/config", HTTP_POST, [this]() { handleApiConfig(); });
     server_.on("/api/history", HTTP_GET, [this]() { handleApiHistory(); });
+    server_.on("/api/days", HTTP_GET, [this]() { handleApiDays(); });
     server_.on("/api/maillog", HTTP_GET, [this]() { handleApiMailLog(); });
     server_.on("/api/testmail", HTTP_POST, [this]() { handleApiTestMail(); });
     server_.on("/api/auth", HTTP_GET, [this]() {
@@ -411,7 +525,7 @@ bool WebPortal::begin(NvsConfig* cfg, const String& password) {
     server_.onNotFound([this]() { server_.send(404, "text/plain", "Nicht gefunden"); });
     server_.begin();
 
-    climateLogValidate();
+    climate_log_.begin();
 
     // mDNS: Portal unter http://briefkastensensor.local/ erreichbar
     if (MDNS.begin(MDNS_HOSTNAME)) {
@@ -451,28 +565,15 @@ void WebPortal::sampleClimate() {
 
     time_t now;
     if (!climate_ || !clockValid(now)) return;
-
-    if (climate_log.count > 0) {
-        uint16_t last = (climate_log.head + CLIMATE_LOG_LEN - 1) % CLIMATE_LOG_LEN;
-        uint32_t last_ts = climate_log.samples[last].ts;
-        // Uhr zurueckgesprungen (z. B. falscher NTP-Wert): Puffer verwerfen
-        if ((uint32_t)now < last_ts) {
-            climate_log.head = 0;
-            climate_log.count = 0;
-        } else if ((uint32_t)now - last_ts < CLIMATE_LOG_INTERVAL_S) {
-            return;
-        }
-    }
+    if (!climate_log_.due((uint32_t)now)) return;
 
     float temp, hum;
     if (!climate_(temp, hum) || isnan(temp) || isnan(hum)) return;
 
-    ClimateSample& s = climate_log.samples[climate_log.head];
-    s.ts     = (uint32_t)now;
-    s.temp10 = (int16_t)lroundf(temp * 10.0f);
-    s.hum10  = (uint16_t)lroundf(constrain(hum, 0.0f, 100.0f) * 10.0f);
-    climate_log.head = (climate_log.head + 1) % CLIMATE_LOG_LEN;
-    if (climate_log.count < CLIMATE_LOG_LEN) climate_log.count++;
+    float out = 0;
+    uint32_t age = 0;
+    bool out_ok = weather_ && weather_->get(out, age);
+    climate_log_.add((uint32_t)now, temp, hum, out_ok, out);
 }
 
 void WebPortal::updateRemote(uint8_t mail, uint8_t batt, float voltage, uint16_t distance) {
@@ -530,42 +631,39 @@ void WebPortal::handleApiStatus() {
     json += ",\"fw\":\"" + String(FW_BUILD) + "\"";
     json += ",\"fw_id\":\"" + String(FW_ID) + "\"";
     json += ",\"pw_set\":" + String(pass_.length() > 0 ? "true" : "false");
+    json += ",\"uptime_s\":" + String(millis() / 1000UL);
+
+    // Aussentemperatur (Open-Meteo)
+    float out = 0;
+    uint32_t out_age = 0;
+    bool out_ok = weather_ && weather_->get(out, out_age);
+    json += ",\"geo_set\":" + String(weather_ && weather_->configured() ? "true" : "false");
+    json += ",\"out_ok\":" + String(out_ok ? "true" : "false");
+    json += ",\"out_temp\":" + String(out, 1);
+    json += ",\"out_age_s\":" + String(out_age);
+    json += ",\"out_err\":\"" + jsonEscape(weather_ ? weather_->lastError() : String("")) + "\"";
     json += "}";
     server_.send(200, "application/json", json);
 }
 
 // ------------------------------------------------------------
-// Klimaverlauf als JSON: {"now":UNIX,"s":[[ts,temp10,hum10],...]}
-// aeltester Wert zuerst, nur Eintraege der letzten 24 Stunden
+// 24-h-Verlauf: {"now":UNIX,"s":[[ts,temp10,hum10,out10|null],...]}
 // ------------------------------------------------------------
 void WebPortal::handleApiHistory() {
-    // Ohne Anmeldung erreichbar (Anzeige bzw. harmlose Aktion)
-
+    // Ohne Anmeldung erreichbar (Anzeige)
     time_t now;
     bool valid = clockValid(now);
+    server_.send(200, "application/json",
+                 climate_log_.historyJson(valid ? (uint32_t)now : 0));
+}
 
-    String json;
-    json.reserve(32 + climate_log.count * 24);
-    json = "{\"now\":" + String(valid ? (uint32_t)now : 0) + ",\"s\":[";
-    bool first = true;
-    if (valid) {
-        uint16_t start = (climate_log.head + CLIMATE_LOG_LEN - climate_log.count) % CLIMATE_LOG_LEN;
-        for (uint16_t i = 0; i < climate_log.count; i++) {
-            const ClimateSample& s = climate_log.samples[(start + i) % CLIMATE_LOG_LEN];
-            if ((uint32_t)now - s.ts > 86400UL) continue;
-            if (!first) json += ',';
-            first = false;
-            json += '[';
-            json += String(s.ts);
-            json += ',';
-            json += String(s.temp10);
-            json += ',';
-            json += String(s.hum10);
-            json += ']';
-        }
-    }
-    json += "]}";
-    server_.send(200, "application/json", json);
+// ------------------------------------------------------------
+// Tagesstatistik: {"d":[[day,in10,out10|null,kh10,cover],...],"today":[...]|null}
+// day = Tage seit 01.01.2020 (Ortszeit)
+// ------------------------------------------------------------
+void WebPortal::handleApiDays() {
+    // Ohne Anmeldung erreichbar (Anzeige)
+    server_.send(200, "application/json", climate_log_.daysJson());
 }
 
 // ------------------------------------------------------------
@@ -752,14 +850,40 @@ void WebPortal::handleApiConfig() {
         json += "\"wifi_ssid\":\"" + jsonEscape(cfg_->readString("wifi_ssid")) + "\"";
         json += ",\"smtp_user\":\"" + jsonEscape(cfg_->readString("smtp_user")) + "\"";
         json += ",\"recipients\":\"" + jsonEscape(cfg_->readString("recipients")) + "\"";
+        json += ",\"geo_lat\":\"" + jsonEscape(cfg_->readString("geo_lat")) + "\"";
+        json += ",\"geo_lon\":\"" + jsonEscape(cfg_->readString("geo_lon")) + "\"";
         json += "}";
         server_.send(200, "application/json", json);
         return;
     }
 
-    // POST: Werte uebernehmen, leere Passwortfelder lassen den
+    // POST: zuerst alle Eingaben pruefen, damit bei einem Fehler
+    // nichts teilweise gespeichert wird
+    // Standort fuer die Aussentemperatur: pruefen und normalisieren
+    struct Geo { const char* key; float min_v; float max_v; const char* name; };
+    const Geo geo[] = {{"geo_lat", -90, 90, "Breitengrad"}, {"geo_lon", -180, 180, "Laengengrad"}};
+    String geo_norm[2];
+    for (const Geo& g : geo) {
+        if (!server_.hasArg(g.key)) continue;
+        String raw = server_.arg(g.key);
+        raw.trim();
+        if (raw.length() == 0) continue;
+        String norm;
+        if (!WeatherClient::normalizeCoord(raw, g.min_v, g.max_v, norm)) {
+            server_.send(400, "text/plain", String("Ungueltiger ") + g.name + ": " + raw);
+            return;
+        }
+        geo_norm[&g - geo] = norm;
+    }
+
+    // Werte uebernehmen, leere Passwortfelder lassen den
     // gespeicherten Wert unveraendert
     bool changed = false;
+    for (int i = 0; i < 2; i++) {
+        if (geo_norm[i].length() > 0 && geo_norm[i] != cfg_->readString(geo[i].key)) {
+            changed |= cfg_->writeString(geo[i].key, geo_norm[i]);
+        }
+    }
     const char* keys[] = {"wifi_ssid", "smtp_user", "recipients"};
     for (const char* key : keys) {
         if (server_.hasArg(key)) {

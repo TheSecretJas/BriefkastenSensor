@@ -37,6 +37,7 @@
 #include "../common/aes_crypto.h"
 #include "smtp_client.h"
 #include "web_portal.h"
+#include "weather_client.h"
 
 // ------------------------------------------------------------
 // Pinbelegung (identisch zur MicroPython-Version)
@@ -82,6 +83,7 @@ Adafruit_BME280  bme;
 AesCrypto        crypto;
 NvsConfig        cfg;
 WebPortal        portal;
+WeatherClient    weather;
 
 SmtpClient*         mailer = nullptr;
 std::vector<String> recipients;
@@ -213,7 +215,9 @@ static void syncClock() {
     if (WiFi.status() != WL_CONNECTED) return;
 
     Serial.println("Starte NTP Zeitsynchronisation");
-    configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+    // Zeitzone Mitteleuropa mit Sommerzeit: Tagesgrenzen der
+    // Klimastatistik und Zeitangaben im Log in Ortszeit
+    configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org", "time.nist.gov");
 
     // Bis zu 15 Sekunden auf eine plausible Zeit warten
     time_t now = 0;
@@ -396,6 +400,10 @@ void setup() {
     portal.begin(&cfg, cfg.readString("portal_pass"));
     portal.attachStatusText(&sys_status);
     portal.attachMailer(mailer);
+    portal.attachWeather(&weather);
+
+    // Aussentemperatur per Open-Meteo, Standort aus der Konfiguration
+    weather.begin(cfg.readString("geo_lat"), cfg.readString("geo_lon"));
     portal.setClimateProvider([](float& temp, float& hum) -> bool {
         if (!bme_ok) return false;
         temp = readTemperatureCalibrated();

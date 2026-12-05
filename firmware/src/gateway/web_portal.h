@@ -23,17 +23,8 @@
 #include <functional>
 #include "../common/nvs_config.h"
 #include "smtp_client.h"
-
-// Klimaverlauf: ein Messwert alle 5 Minuten, 288 Werte = 24 Stunden.
-// Zeitstempel als Unix-Zeit (NTP), Werte als Zehntel (21.4 C -> 214).
-static const uint16_t CLIMATE_LOG_LEN        = 288;
-static const uint32_t CLIMATE_LOG_INTERVAL_S = 300;
-
-struct ClimateSample {
-    uint32_t ts;      // Unix-Zeit in Sekunden
-    int16_t  temp10;  // Temperatur in 0.1 C
-    uint16_t hum10;   // Luftfeuchte in 0.1 %
-};
+#include "climate_log.h"
+#include "weather_client.h"
 
 // Zuletzt bekannter Zustand des Sendemoduls
 struct RemoteState {
@@ -65,6 +56,9 @@ public:
 
     void setClimateProvider(ClimateProvider p) { climate_ = p; }
 
+    // Aussentemperatur fuer Anzeige und Aufzeichnung
+    void attachWeather(const WeatherClient* weather) { weather_ = weather; }
+
     // Zugriff auf das Versandprotokoll des SMTP-Clients
     void attachMailer(const SmtpClient* mailer) { mailer_ = mailer; }
 
@@ -84,6 +78,7 @@ private:
     void handleApiReset();
     void handleApiConfig();
     void handleApiHistory();
+    void handleApiDays();
     void handleApiMailLog();
     void handleApiTestMail();
     void handleOtaUpload();
@@ -99,6 +94,8 @@ private:
     RemoteState     remote_;
     volatile bool   reset_pending_ = false;
     const SmtpClient* mailer_ = nullptr;
+    const WeatherClient* weather_ = nullptr;
+    ClimateLog      climate_log_;
     bool            test_pending_ = false;
 
     // Zustand eines laufenden Firmware-Uploads

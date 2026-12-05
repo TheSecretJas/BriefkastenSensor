@@ -22,9 +22,12 @@ Akkuspannung (Warnung unter 3.45 V, Rücksetzen über 3.60 V).
 Zusätzlich sendet der Sender bei jedem Aufwachen ein SYNC-Paket mit
 Flags, Akkuspannung und Distanz. Das Gateway zeigt diese Werte zusammen
 mit dem Raumklima in einem Web-Portal unter http://briefkastensensor.local/
-an, inklusive Temperatur- und Feuchteverlauf der letzten 24 Stunden,
-einem Protokoll des letzten E-Mail-Versands, einem Testmail-Button und
-einem Firmware-Update per Upload.
+an. Das Portal hat drei Reiter: Übersicht (Briefkasten, Raumklima mit
+24-h-Verlauf), Verlauf (Innen- und Außentemperatur, Differenz,
+Tageswerte und Heizgradstunden pro Monat) und System (E-Mail-Protokoll,
+Testmail, Firmware-Update, Konfiguration). Die Außentemperatur kommt
+von Open-Meteo (kostenlos, ohne API-Key) für den im Portal
+eingetragenen Standort.
 Über das Portal lassen sich WLAN-, SMTP- und Empfänger-Einstellungen
 ändern sowie die Sender-Flags ferngesteuert zurücksetzen: Nach jedem
 SYNC lauscht der Sender zwei Sekunden auf Kommandos, das Gateway stellt
@@ -114,7 +117,9 @@ Die Firmware ist als PlatformIO-Projekt mit drei Umgebungen organisiert:
   im RTC-RAM; ein Power-Cycle setzt sie zurück.
 - `gateway`: LoRa-Empfang per Interrupt, E-Mail-Versand über Gmail
   (Port 465, TLS mit Zertifikatsprüfung gegen die Google-Roots, NTP-Zeitsync),
-  OLED-Anzeige, Web-Portal mit mDNS, Task-Watchdog.
+  OLED-Anzeige, Web-Portal mit mDNS, Task-Watchdog, Außentemperatur
+  per Open-Meteo (HTTP, eigener Task alle 15 min), Klimaverlauf im
+  RTC-RAM (24 h) und Tagesstatistik im NVS (bis 366 Tage).
 - `provision`: liest die lokale `.env` beim Kompilieren ein und schreibt
   die Zugangsdaten einmalig in den NVS des jeweiligen Chips.
 
