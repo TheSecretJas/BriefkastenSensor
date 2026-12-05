@@ -59,6 +59,12 @@ static const int PIN_LORA_BUSY = 13;
 
 static const uint32_t WDT_TIMEOUT_S = 15;
 static const uint32_t ALERT_HOLD_S  = 60;   // Anzeigedauer des Postalarms
+
+// Temperaturkorrektur des BME280, ermittelt durch Vergleich mit einem
+// externen Referenzsensor (Messwert lag 0.7 C zu hoch, vermutlich
+// Eigenerwaermung durch die Gateway-Elektronik). Wirkt auf OLED,
+// Portal und Klimaverlauf.
+static const float TEMP_OFFSET_C = -0.7f;
 // Wartezeit auf Folgepakete eines Bursts. Muss laenger sein als das
 // Quittungsfenster des Senders (ACK_WAIT_MS = 2000 ms) plus Sendedauer
 // eines Pakets, damit eine Wiederholung nach verlorener Quittung noch
@@ -110,6 +116,13 @@ void IRAM_ATTR onLoraReceive() {
 }
 
 // ------------------------------------------------------------
+// Kalibrierte Temperatur des BME280
+// ------------------------------------------------------------
+static float readTemperatureCalibrated() {
+    return bme.readTemperature() + TEMP_OFFSET_C;
+}
+
+// ------------------------------------------------------------
 // OLED-Anzeige: Raumklima und Statuszeile
 // ------------------------------------------------------------
 static void updateScreen() {
@@ -125,7 +138,7 @@ static void updateScreen() {
     }
 
     if (bme_ok) {
-        float temp_c = bme.readTemperature();
+        float temp_c = readTemperatureCalibrated();
         float hum_p  = bme.readHumidity();
         display.setCursor(0, 20);
         display.print("Temp ");
@@ -384,7 +397,7 @@ void setup() {
     portal.attachStatusText(&sys_status);
     portal.setClimateProvider([](float& temp, float& hum) -> bool {
         if (!bme_ok) return false;
-        temp = bme.readTemperature();
+        temp = readTemperatureCalibrated();
         hum  = bme.readHumidity();
         return true;
     });

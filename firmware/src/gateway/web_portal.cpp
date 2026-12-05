@@ -21,7 +21,9 @@ static const char* MDNS_HOSTNAME = "briefkastensensor";
 // Stromausfall ist der Speicher undefiniert, die Magic-Zahl und
 // die Grenzpruefung erkennen das und leeren den Puffer.
 // ------------------------------------------------------------
-static const uint32_t CLIMATE_LOG_MAGIC = 0xC11A7E01;
+// Bei Aenderung des Datenformats oder der Kalibrierung erhoehen,
+// damit alte Werte nach dem Flashen verworfen werden.
+static const uint32_t CLIMATE_LOG_MAGIC = 0xC11A7E02;
 
 struct ClimateLog {
     uint32_t      magic;
