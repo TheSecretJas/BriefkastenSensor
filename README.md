@@ -28,7 +28,8 @@ Flags, Akkuspannung und Distanz. Das Gateway zeigt diese Werte zusammen
 mit dem Raumklima in einem Web-Portal unter http://briefkastensensor.local/
 an. Das Portal hat drei Reiter: Übersicht (Briefkasten, Raumklima mit
 24-h-Verlauf), Verlauf (Innen- und Außentemperatur, Differenz,
-Tageswerte und Heizgradstunden pro Monat) und System (E-Mail-Protokoll,
+Tageswerte und Heizgradstunden pro Monat, Akkuspannung des Senders
+mit Trend und Tageswerten) und System (E-Mail-Protokoll,
 Testmail, Firmware-Update, Konfiguration). Die Außentemperatur kommt
 von Open-Meteo (kostenlos, ohne API-Key) für den im Portal
 eingetragenen Standort.

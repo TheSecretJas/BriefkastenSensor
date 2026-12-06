@@ -27,6 +27,7 @@
 #include "climate_log.h"
 #include "weather_client.h"
 #include "link_guard.h"
+#include "battery_log.h"
 
 // Zuletzt bekannter Zustand des Sendemoduls
 struct RemoteState {
@@ -93,6 +94,7 @@ private:
     void handleApiConfig();
     void handleApiHistory();
     void handleApiDays();
+    void handleApiBattery();
     void handleApiMailLog();
     void handleApiTestMail();
     void handleApiThresholds();
@@ -113,6 +115,7 @@ private:
     const WeatherClient* weather_ = nullptr;
     LinkGuard*      link_ = nullptr;
     ClimateLog      climate_log_;
+    BatteryLog      batt_log_;
     bool            test_pending_ = false;
     bool            thr_pending_  = false;
     SenderThresholds thr_want_;

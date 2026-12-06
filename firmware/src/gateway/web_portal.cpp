@@ -133,6 +133,24 @@ static const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
 </div>
 
 <div class="card">
+ <h2>Akku Sender</h2>
+ <div class="big">
+  <div><span>Aktuell</span><b id="bNow">-</b></div>
+  <div><span>Trend (7 Tage)</span><b id="bTrend">-</b></div>
+  <div><span>Warnung unter</span><b id="bWarn">-</b></div>
+ </div>
+ <div class="lg"><i style="background:#d68910"></i>Spannung, letzte 7 Tage<i style="background:#c0392b"></i>Warnschwelle</div>
+ <svg id="chB" class="chart" viewBox="0 0 500 160"></svg>
+ <div class="lg"><i style="background:#d68910"></i>&Oslash; pro Tag<i style="background:#f0c27b"></i>Minimum / Maximum</div>
+ <svg id="chBDays" class="chart" viewBox="0 0 500 160"></svg>
+ <p class="note">Ein Messwert pro Kontakt des Senders (alle zwei Stunden),
+ bis zu 30 Tage. Der Verlauf liegt im RAM des Gateways und &uuml;bersteht
+ Neustarts und Firmware-Updates, nicht aber einen Stromausfall. Die
+ Spannung schwankt mit der Temperatur; aussagekr&auml;ftig ist der Trend
+ &uuml;ber mehrere Tage.</p>
+</div>
+
+<div class="card">
  <h2>Langzeit (Tageswerte)</h2>
  <div class="lg"><i style="background:#c0392b"></i>&Oslash; innen<i style="background:#2b6cb0"></i>&Oslash; au&szlig;en</div>
  <svg id="chDays" class="chart" viewBox="0 0 500 170"></svg>
@@ -252,7 +270,7 @@ function tab(n){
   $('p-'+k).classList.toggle('on',k==n);$('t-'+k).classList.toggle('on',k==n);
  }
  if(location.hash!="#"+n)history.replaceState(null,"","#"+n);
- if(n=="verlauf")loadDays();
+ if(n=="verlauf"){loadDays();loadBattery();}
  if(n=="system")loadMailLog();
 }
 function fmtDur(s){
@@ -292,6 +310,9 @@ async function poll(){
   $('pwHint').textContent=d.pw_set?"":
    "Noch kein Portal-Passwort gesetzt: Konfiguration und Firmware sind f\u00FCr alle im WLAN \u00E4nderbar.";
   showThr(d);
+  const wv=d.thr?d.thr[2]/1000:null;
+  if(wv!==warnV){warnV=wv;loadBattery();}
+  $('bWarn').textContent=warnV?warnV.toFixed(2)+" V":"-";
   $('lnk').textContent=d.link_legacy?(d.link_learn?"anlernen aktiv":"Altformat erlaubt"):"aktiv (Z\u00E4hler "+d.link_ctr+")";
   $('lnk').className="val "+(d.link_legacy?"warn":"ok");
   $('lnkDrop').textContent="wiederholt: "+d.link_replay+", nicht authentisch: "+d.link_reject;
@@ -344,21 +365,23 @@ function drawChart(id,series,o){
  const svg=$(id),W=500,H=o.h||170,L=38,R=8,T=8,B=22;
  const pts=[];
  for(const s of series)for(const p of s.d)if(p[1]!=null&&p[0]>=o.x0&&p[0]<=o.x1)pts.push(p[1]);
+ const hl=o.hlines||[];
  if(pts.length<(o.min||2)){
   svg.innerHTML='<text x="250" y="'+(H/2)+'" text-anchor="middle">'+(o.empty||"noch zu wenig Messwerte")+'</text>';return;
  }
- let lo=Math.min(...pts),hi=Math.max(...pts);
+ let lo=Math.min(...pts,...hl.map(l=>l[0])),hi=Math.max(...pts,...hl.map(l=>l[0]));
  if(o.zero){lo=Math.min(lo,0);hi=Math.max(hi,0);}
- const span=Math.max(hi-lo,2);
- const step=[0.5,1,2,5,10,20,50].find(v=>span/v<=5)||50;
+ const span=Math.max(hi-lo,o.minSpan||2);
+ const step=[0.05,0.1,0.2,0.5,1,2,5,10,20,50].find(v=>span/v<=5)||50;
  lo=Math.floor((lo-span*.05)/step)*step;hi=Math.ceil((hi+span*.05)/step)*step;
  const X=t=>L+(t-o.x0)/(o.x1-o.x0)*(W-L-R);
  const Y=v=>T+(hi-v)/(hi-lo)*(H-T-B);
  let s='';
  for(let v=lo;v<=hi+1e-9;v+=step){
   s+='<line x1="'+L+'" x2="'+(W-R)+'" y1="'+Y(v)+'" y2="'+Y(v)+'" stroke="'+(o.zero&&Math.abs(v)<1e-9?'#999':'#e3e3e3')+'"/>';
-  s+='<text x="'+(L-4)+'" y="'+(Y(v)+4)+'" text-anchor="end">'+(+v.toFixed(1))+'</text>';
+  s+='<text x="'+(L-4)+'" y="'+(Y(v)+4)+'" text-anchor="end">'+(+v.toFixed(2))+'</text>';
  }
+ for(const l of hl)s+='<line x1="'+L+'" x2="'+(W-R)+'" y1="'+Y(l[0])+'" y2="'+Y(l[0])+'" stroke="'+l[1]+'" stroke-dasharray="5 4"/>';
  for(const t of o.ticks){
   s+='<line x1="'+X(t[0])+'" x2="'+X(t[0])+'" y1="'+T+'" y2="'+(H-B)+'" stroke="#eee"/>';
   s+='<text x="'+X(t[0])+'" y="'+(H-6)+'" text-anchor="middle">'+t[1]+'</text>';
@@ -467,6 +490,47 @@ async function loadDays(){
  }catch(e){}
 }
 
+// ---------- Akku Sender ----------
+let warnV=null;
+async function loadBattery(){
+ try{
+  const j=await (await fetch('/api/battery')).json();
+  const off=Date.now()-j.now*1000;
+  const pts=j.s.map(e=>[e[0]*1000+off,e[1]/1000]);
+  const x1=Date.now(),x0=x1-7*864e5;
+  const ticks=[];
+  for(let k=6;k>=0;k--){const d=new Date(x1-k*864e5);d.setHours(0,0,0,0);if(d.getTime()>x0)ticks.push([d.getTime(),d.getDate()+"."+(d.getMonth()+1)+"."]);}
+  const hl=warnV?[[warnV,'#c0392b']]:[];
+  drawChart('chB',[{d:pts,c:'#d68910'}],{x0,x1,gap:5*36e5,ticks,dots:true,h:160,minSpan:0.2,hlines:hl});
+  $('bNow').textContent=pts.length?pts[pts.length-1][1].toFixed(2)+" V":"-";
+  // Trend: lineare Regression ueber 7 Tage, erst ab 2 Tagen Daten
+  const w=pts.filter(p=>p[0]>=x0);
+  if(w.length>=6&&w[w.length-1][0]-w[0][0]>=2*864e5){
+   const n=w.length,mx=w.reduce((a,p)=>a+p[0],0)/n,my=w.reduce((a,p)=>a+p[1],0)/n;
+   let sxy=0,sxx=0;for(const p of w){sxy+=(p[0]-mx)*(p[1]-my);sxx+=(p[0]-mx)**2;}
+   const mvDay=sxy/sxx*864e5*1000;
+   $('bTrend').textContent=(mvDay>=0?"+":"")+mvDay.toFixed(0)+" mV/Tag";
+  }else $('bTrend').textContent="-";
+  // Tageswerte (Ortszeit)
+  const days={};
+  for(const p of pts){
+   const d=new Date(p[0]);d.setHours(12,0,0,0);
+   const k=d.getTime(),e=days[k]||(days[k]={n:0,s:0,lo:9,hi:0});
+   e.n++;e.s+=p[1];e.lo=Math.min(e.lo,p[1]);e.hi=Math.max(e.hi,p[1]);
+  }
+  const ks=Object.keys(days).map(Number).sort((a,b)=>a-b);
+  const today=new Date(x1);today.setHours(12,0,0,0);
+  const dx1=today.getTime()+1.5*864e5,dx0=Math.min(ks.length?ks[0]:dx1,today.getTime()-13*864e5)-0.5*864e5;
+  const dticks=[];
+  for(let x=today.getTime();x>dx0;x-=7*864e5){const d=new Date(x);dticks.unshift([x,d.getDate()+"."+(d.getMonth()+1)+"."]);}
+  drawChart('chBDays',[
+   {d:ks.map(k=>[k,days[k].lo]),c:'#f0c27b'},
+   {d:ks.map(k=>[k,days[k].hi]),c:'#f0c27b'},
+   {d:ks.map(k=>[k,days[k].s/days[k].n]),c:'#d68910'}],
+   {x0:dx0,x1:dx1,gap:1.5*864e5,ticks:dticks,dots:true,min:1,h:160,minSpan:0.2,hlines:hl,empty:"noch keine Tageswerte"});
+ }catch(e){}
+}
+
 // ---------- E-Mail ----------
 function esc(t){return String(t).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
 async function loadMailLog(){
@@ -551,6 +615,7 @@ poll();loadHistory();loadConfig();
 setInterval(poll,5000);setInterval(loadHistory,60000);
 setInterval(()=>{if(cur=="system")loadMailLog();},5000);
 setInterval(()=>{if(cur=="verlauf")loadDays();},600000);
+setInterval(()=>{if(cur=="verlauf")loadBattery();},300000);
 </script>
 </body>
 </html>)HTML";
@@ -585,6 +650,7 @@ bool WebPortal::begin(NvsConfig* cfg, const String& password) {
     server_.on("/api/config", HTTP_POST, [this]() { handleApiConfig(); });
     server_.on("/api/history", HTTP_GET, [this]() { handleApiHistory(); });
     server_.on("/api/days", HTTP_GET, [this]() { handleApiDays(); });
+    server_.on("/api/battery", HTTP_GET, [this]() { handleApiBattery(); });
     server_.on("/api/maillog", HTTP_GET, [this]() { handleApiMailLog(); });
     server_.on("/api/testmail", HTTP_POST, [this]() { handleApiTestMail(); });
     server_.on("/api/thresholds", HTTP_POST, [this]() { handleApiThresholds(); });
@@ -600,6 +666,7 @@ bool WebPortal::begin(NvsConfig* cfg, const String& password) {
     server_.begin();
 
     climate_log_.begin();
+    batt_log_.begin();
 
     // Vorgemerkte Sender-Schwellwerte ueberstehen einen Neustart
     Preferences p;
@@ -664,6 +731,10 @@ void WebPortal::sampleClimate() {
 
 void WebPortal::updateRemote(uint8_t mail, uint8_t batt, float voltage, uint16_t distance,
                              const SenderThresholds* thr) {
+    // Akkuverlauf (nur mit gueltiger Uhr, sonst fehlt der Zeitbezug)
+    time_t now;
+    if (clockValid(now)) batt_log_.add((uint32_t)now, voltage);
+
     remote_.thr_valid    = thr != nullptr;
     if (thr) remote_.thr = *thr;
     remote_.valid        = true;
@@ -797,6 +868,14 @@ void WebPortal::handleApiStatus() {
 // ------------------------------------------------------------
 // 24-h-Verlauf: {"now":UNIX,"s":[[ts,temp10,hum10,out10|null],...]}
 // ------------------------------------------------------------
+// Akkuverlauf des Senders: {"now":UNIX,"s":[[ts,mv],...]}
+void WebPortal::handleApiBattery() {
+    // Ohne Anmeldung erreichbar (Anzeige)
+    time_t now;
+    bool valid = clockValid(now);
+    server_.send(200, "application/json", batt_log_.json(valid ? (uint32_t)now : 0));
+}
+
 void WebPortal::handleApiHistory() {
     // Ohne Anmeldung erreichbar (Anzeige)
     time_t now;
