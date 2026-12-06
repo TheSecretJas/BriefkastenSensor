@@ -7,19 +7,12 @@
 // ============================================================
 
 #include "battery_log.h"
-#include "esp_attr.h"
+#include "rtc_store.h"
 
 static const uint32_t BATT_MAGIC = 0xBA77E001;
 
-struct BattRing {
-    uint32_t magic;
-    uint16_t head;
-    uint16_t count;
-    uint32_t ts[BATT_LOG_LEN];
-    uint16_t mv[BATT_LOG_LEN];
-};
-
-RTC_NOINIT_ATTR static BattRing bring;
+// Puffer im gemeinsamen RTC-Block (rtc_store.h)
+static RtcBattRing& bring = rtc_store.batt;
 
 void BatteryLog::begin() {
     if (bring.magic != BATT_MAGIC || bring.head >= BATT_LOG_LEN ||

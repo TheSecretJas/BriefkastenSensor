@@ -8,7 +8,7 @@
 // Aufzeichnung des Raumklimas und der Aussentemperatur.
 //
 // 1. 24-h-Verlauf: alle 5 Minuten ein Messwert (Innen, Feuchte, Aussen)
-//    als Ringpuffer im RTC-RAM. Uebersteht Software-Neustarts, nicht
+//    als Ringpuffer im RTC-RAM (rtc_store.h). Uebersteht Software-Neustarts, nicht
 //    aber einen Stromausfall.
 // 2. Tagesstatistik: pro Kalendertag (Ortszeit) Mittelwerte innen und
 //    aussen sowie die Heizgradstunden (Summe der Differenz innen minus
