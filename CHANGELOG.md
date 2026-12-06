@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
+
+## [3.0.0] - 2026-12-06
+### Upgrade Notes
+* **Breaking: new radio format.** Sender and gateway must both be updated. Update the gateway first (portal update or USB), then flash the sender via USB (plain upload, no flash erase, no re-provisioning; the AES key stays). The new gateway still accepts an old sender until the first authenticated packet arrives and locks the old format afterwards. A new sender does not work with an old gateway.
+* The 24 h climate history and the battery history start empty once after updating to this version (RTC memory layout consolidated). Daily statistics in NVS are kept.
+
 ### Added
 * **Sender Battery History:** The gateway records the sender's battery voltage from every SYNC (one value per 2 h, up to 360 values / 30 days) in an RTC RAM ring buffer that survives software restarts and portal updates but not a power loss. The History tab shows the last 7 days with the warning threshold, a 7-day trend (mV/day, linear regression) and daily mean/min/max for up to 30 days. New endpoint `/api/battery`.
 * **Authenticated Radio Link with Replay Protection:** LoRa packets now use AES-128-GCM (`[0x02][nonce 12][ciphertext][tag 16]`) with a key derived from the provisioned AES key via HMAC-SHA256. Any modified packet is rejected; the old AES-CBC format had no integrity protection and its first block could be altered by flipping IV bits. Every sender packet carries a strictly increasing counter in the nonce (reserved in NVS in blocks of 256, survives power loss); the gateway stores the last accepted counter in NVS and drops replays. Commands carry the counter of the SYNC they answer (`CMD #CTR RESET FLAGS`, `CMD #CTR SET ...`) and are accepted only once; event IDs for the ACK handshake are counter-based instead of random. The gateway accepts the old format only until the first authenticated packet arrives, then locks it permanently and always replies in the format of the received packet. The portal shows the link state and dropped packets and offers "Sender neu anlernen" (login required) after re-provisioning the sender.
@@ -17,6 +23,7 @@ All notable changes to this project will be documented in this file.
 * **Timezone:** The gateway now uses CET/CEST, so day boundaries and log timestamps are local time.
 * **Climate History:** The web portal now shows 24-hour temperature and humidity charts (SVG, no external libraries) with daily min/max. The gateway samples the BME280 every 5 minutes into a 288-entry ring buffer in RTC memory, which survives software restarts (WiFi loss, config change, watchdog) but not a power loss. New endpoint `/api/history`. Recording requires a valid NTP time.
 ### Changed
+* **RTC Memory Layout:** All data that survives software restarts (24 h climate history, running day sums, battery history) now lives in one `RtcStore` block (`rtc_store.h`) instead of separate `RTC_NOINIT` variables. Previously the linker could place them differently in a new build, so a firmware update silently discarded the history. New blocks are only appended at the end.
 * **Temperature Calibration:** Applied a −0.7 °C offset to the gateway BME280 temperature (OLED, portal, history), determined against an external reference sensor.
 * **Power Management:** Increased the deep-sleep interval from 1 h to 2 h.
 * **Gateway Burst Window:** Raised the wait for follow-up packets from 800 ms to 3 s, so a sender retry after a lost ACK is still acknowledged before the blocking email dispatch starts.

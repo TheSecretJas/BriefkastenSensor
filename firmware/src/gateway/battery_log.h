@@ -7,7 +7,7 @@
 // ============================================================
 // Verlauf der Akkuspannung des Senders. Jedes SYNC (alle 2 h) liefert
 // einen Messwert; gespeichert werden die letzten 360 Werte (ca. 30 Tage)
-// als Ringpuffer im RTC-RAM. Uebersteht Software-Neustarts (Portal-
+// als Ringpuffer im gemeinsamen RTC-Block (rtc_store.h). Uebersteht Software-Neustarts (Portal-
 // Update, Konfigurationsaenderung, Watchdog), nicht aber einen
 // Stromausfall. Tageswerte berechnet das Portal aus diesen Rohwerten.
 

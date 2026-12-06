@@ -8,38 +8,21 @@
 
 #include "climate_log.h"
 #include <time.h>
-#include "esp_attr.h"
+#include "rtc_store.h"
 #include "nvs.h"
 
 // ------------------------------------------------------------
-// 24-h-Ringpuffer im RTC-RAM. RTC_NOINIT_ATTR: Inhalt uebersteht
-// Software-Neustarts, nach Stromausfall erkennen Magic-Zahl und
-// Grenzpruefung den undefinierten Speicher.
+// 24-h-Ringpuffer und Tagessummen im gemeinsamen RTC-Block
+// (rtc_store.h). Inhalt uebersteht Software-Neustarts, nach
+// Stromausfall erkennen Magic-Zahl und Grenzpruefung den
+// undefinierten Speicher.
 // Magic nur bei Aenderung des Datenformats erhoehen.
 // ------------------------------------------------------------
 static const uint32_t RING_MAGIC = 0xC11A7E03;  // 03: Aussenwert ergaenzt
 static const uint32_t ACC_MAGIC  = 0xDA7A0001;
 
-struct Ring {
-    uint32_t      magic;
-    uint16_t      head;   // naechste Schreibposition
-    uint16_t      count;  // Anzahl gueltiger Eintraege
-    ClimateSample samples[CLIMATE_LOG_LEN];
-};
-
-// Summen des laufenden Tages
-struct DayAcc {
-    uint32_t magic;
-    uint16_t day;
-    uint16_t n_in;
-    int32_t  sum_in10;
-    uint16_t n_out;
-    int32_t  sum_out10;
-    float    kh;      // Heizgradstunden in Kh
-};
-
-RTC_NOINIT_ATTR static Ring   ring;
-RTC_NOINIT_ATTR static DayAcc acc;
+static RtcClimateRing& ring = rtc_store.climate;
+static RtcDayAcc&      acc  = rtc_store.day;
 
 // Tagesstatistik als Ringpuffer, gespeichert als ein NVS-Blob
 struct DayStore {
