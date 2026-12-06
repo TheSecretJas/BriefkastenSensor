@@ -10,11 +10,34 @@
 // versendet E-Mail-Benachrichtigungen. Das OLED zeigt Raumklima
 // (BME280) und Systemstatus an. Ein Watchdog ueberwacht die Hauptschleife.
 //
+// Funksicherheit: Pakete sind mit AES-128-GCM verschluesselt und
+// authentisiert (aes_crypto.h). Pakete des Senders muessen einen
+// steigenden Zaehler tragen (LinkGuard, Wiederholschutz). Kommandos an
+// den Sender enthalten den Zaehler des SYNC, auf das sie antworten
+// ("CMD #ZAEHLER ..."). Das Altformat (AES-CBC) eines alten Senders wird
+// nur bis zum ersten gesicherten Paket angenommen und dann gesperrt.
+// Antworten gehen stets im Format des empfangenen Pakets zurueck.
+//
+// Handshake: Ereignismeldungen des Senders tragen eine Nonce im Format
+// "STATUS ... #NONCE" und werden unmittelbar mit "ACK #NONCE" quittiert.
+// Trifft dieselbe Nonce erneut ein (Quittung ging verloren), wird nur
+// die Quittung wiederholt, das Ereignis aber nicht doppelt verarbeitet.
+// Meldungen ohne Nonce (Altformat) werden weiterhin akzeptiert.
+//
 // Zusaetzlich stellt das Gateway ein LAN-Web-Portal unter
 // http://briefkastensensor.local/ bereit. Es zeigt den Zustand des
 // Sendemoduls (SYNC-Pakete: Flags, Akkuspannung, Distanz), erlaubt
 // Konfigurationsaenderungen und kann ein Flag-Reset-Kommando an den
-// Sender zustellen. SYNC-Pakete loesen keine E-Mail aus.
+// Sender zustellen.
+//
+// Benachrichtigungsstatus: Das Gateway merkt sich (im NVS), ob fuer
+// den aktuellen Posteinwurf bzw. die aktuelle Akkuwarnung bereits eine
+// E-Mail verschickt wurde. Meldet ein SYNC-Paket ein gesetztes Flag,
+// zu dem keine E-Mail ging (Ereignispaket verloren, z. B. waehrend
+// eines blockierenden Mailversands oder Neustarts, beim alten Sender
+// ohne Handshake), wird die E-Mail nachgeholt. Ein geloeschtes Flag im
+// SYNC setzt den Status zurueck. Das verhindert zugleich doppelte
+// E-Mails, wenn ein Ereignis wegen verlorener Quittung erneut kommt.
 
 #include <Arduino.h>
 #include <Wire.h>
@@ -26,11 +49,14 @@
 #include <Adafruit_BME280.h>
 #include "esp_task_wdt.h"
 #include <time.h>
+#include <Preferences.h>
 
 #include "../common/nvs_config.h"
 #include "../common/aes_crypto.h"
 #include "smtp_client.h"
 #include "web_portal.h"
+#include "weather_client.h"
+#include "link_guard.h"
 
 // ------------------------------------------------------------
 // Pinbelegung (identisch zur MicroPython-Version)
@@ -53,7 +79,17 @@ static const int PIN_LORA_BUSY = 13;
 
 static const uint32_t WDT_TIMEOUT_S = 15;
 static const uint32_t ALERT_HOLD_S  = 60;   // Anzeigedauer des Postalarms
-static const uint32_t BURST_WAIT_MS = 800;  // Wartezeit auf Folgepakete
+
+// Temperaturkorrektur des BME280, ermittelt durch Vergleich mit einem
+// externen Referenzsensor (Messwert lag 0.7 C zu hoch, vermutlich
+// Eigenerwaermung durch die Gateway-Elektronik). Wirkt auf OLED,
+// Portal und Klimaverlauf.
+static const float TEMP_OFFSET_C = -0.7f;
+// Wartezeit auf Folgepakete eines Bursts. Muss laenger sein als das
+// Quittungsfenster des Senders (ACK_WAIT_MS = 2000 ms) plus Sendedauer
+// eines Pakets, damit eine Wiederholung nach verlorener Quittung noch
+// vor dem blockierenden E-Mail-Versand verarbeitet und quittiert wird.
+static const uint32_t BURST_WAIT_MS = 3000;
 
 // ------------------------------------------------------------
 // Globale Objekte und Zustaende
@@ -66,6 +102,13 @@ Adafruit_BME280  bme;
 AesCrypto        crypto;
 NvsConfig        cfg;
 WebPortal        portal;
+WeatherClient    weather;
+LinkGuard        link_guard;
+
+// Format des zuletzt empfangenen Pakets, Antworten gehen im selben Format
+bool     rx_legacy    = false;
+uint32_t rx_counter   = 0;   // Zaehler des zuletzt angenommenen Pakets
+uint32_t tx_counter   = 0;   // Zaehler fuer Gateway-Pakete (nur Nonce-Eindeutigkeit)
 
 SmtpClient*         mailer = nullptr;
 std::vector<String> recipients;
@@ -76,11 +119,27 @@ bool     alert_active = false;
 uint32_t alert_time   = 0;
 bool     bme_ok       = false;
 
+// Nonce des zuletzt verarbeiteten Ereignisses fuer die Duplikaterkennung
+uint32_t last_evt_nonce = 0;
+
+// Benachrichtigungsstatus (siehe Dateikopf), im NVS gesichert
+bool mail_notified = false;
+bool batt_notified = false;
+// Im laufenden Burst eingetroffene Ereignisse. Ein SYNC mit
+// geloeschtem Flag im selben Burst bedeutet beim neuen Sender nur,
+// dass die Quittung nicht ankam, und setzt den Status nicht zurueck.
+bool burst_mail_evt = false;
+bool burst_batt_evt = false;
+
 // Aufgeschobener E-Mail-Versand: wird erst nach dem Abarbeiten
-// eines Paket-Bursts ausgefuehrt, damit das Reset-Kommando das
-// Empfangsfenster des Senders nicht verpasst
-String pending_subject;
-String pending_body;
+// eines Paket-Bursts ausgefuehrt, damit Quittung und Reset-Kommando
+// die Empfangsfenster des Senders nicht verpassen
+// Mehrere Ereignisse pro Burst moeglich (Akku und Post), daher Liste.
+struct PendingMail {
+    String subject;
+    String body;
+};
+std::vector<PendingMail> pending_mails;
 
 // RX-Flag wird in der Interruptroutine gesetzt
 volatile bool msg_flag = false;
@@ -90,6 +149,13 @@ volatile bool msg_flag = false;
 // ------------------------------------------------------------
 void IRAM_ATTR onLoraReceive() {
     msg_flag = true;
+}
+
+// ------------------------------------------------------------
+// Kalibrierte Temperatur des BME280
+// ------------------------------------------------------------
+static float readTemperatureCalibrated() {
+    return bme.readTemperature() + TEMP_OFFSET_C;
 }
 
 // ------------------------------------------------------------
@@ -108,7 +174,7 @@ static void updateScreen() {
     }
 
     if (bme_ok) {
-        float temp_c = bme.readTemperature();
+        float temp_c = readTemperatureCalibrated();
         float hum_p  = bme.readHumidity();
         display.setCursor(0, 20);
         display.print("Temp ");
@@ -137,6 +203,66 @@ static void logUi(const String& console_text, const String& oled_text = "",
     sys_status = oled_text.length() ? oled_text : console_text.substring(0, 16);
     status_until = millis() / 1000 + duration_s;
     updateScreen();
+}
+
+// ------------------------------------------------------------
+// Ruhetext der OLED-Statuszeile: zeigt liegende Post und Akkuwarnung
+// statt "RX Ready" (max. 21 Zeichen)
+// ------------------------------------------------------------
+static String idleStatus() {
+    if (mail_notified && batt_notified) return "Post da, Akku laden";
+    if (mail_notified) return "Post im Briefkasten";
+    if (batt_notified) return "Akku laden";
+    return "RX Ready";
+}
+
+// ------------------------------------------------------------
+// Benachrichtigungsstatus laden und speichern (nur bei Aenderung)
+// ------------------------------------------------------------
+static void loadNotifyState() {
+    Preferences p;
+    if (p.begin("gw_state", true)) {
+        mail_notified = p.getBool("mail", false);
+        batt_notified = p.getBool("batt", false);
+        p.end();
+    }
+}
+
+static void saveNotifyState() {
+    Preferences p;
+    if (p.begin("gw_state", false)) {
+        p.putBool("mail", mail_notified);
+        p.putBool("batt", batt_notified);
+        p.end();
+    }
+}
+
+static void setMailNotified(bool v) {
+    if (mail_notified == v) return;
+    mail_notified = v;
+    saveNotifyState();
+    updateScreen();
+}
+
+static void setBattNotified(bool v) {
+    if (batt_notified == v) return;
+    batt_notified = v;
+    saveNotifyState();
+    updateScreen();
+}
+
+static void queueMailAlert(const char* note) {
+    alert_active = true;
+    alert_time = millis() / 1000;
+    pending_mails.push_back({"Posteinwurf",
+        String("Die Sensorik meldet einen Einwurf, neue Post liegt zur Abholung bereit.") + note});
+    setMailNotified(true);
+}
+
+static void queueBattAlert(const char* note) {
+    pending_mails.push_back({"Akku kritisch",
+        String("Die Akkuspannung am Sendemodul ist unter die kritische Schwelle gefallen. Bitte aufladen!") + note});
+    setBattNotified(true);
 }
 
 // ------------------------------------------------------------
@@ -183,7 +309,9 @@ static void syncClock() {
     if (WiFi.status() != WL_CONNECTED) return;
 
     Serial.println("Starte NTP Zeitsynchronisation");
-    configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+    // Zeitzone Mitteleuropa mit Sommerzeit: Tagesgrenzen der
+    // Klimastatistik und Zeitangaben im Log in Ortszeit
+    configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org", "time.nist.gov");
 
     // Bis zu 15 Sekunden auf eine plausible Zeit warten
     time_t now = 0;
@@ -211,13 +339,16 @@ static void ensureNetwork() {
 }
 
 // ------------------------------------------------------------
-// Verschluesseltes Kommando an den Sender uebertragen.
-// Wird unmittelbar nach einem SYNC-Paket aufgerufen, da der Sender
-// nur dann sein Empfangsfenster geoeffnet hat.
+// Verschluesselten Downlink an den Sender uebertragen.
+// Wird nur aufgerufen, wenn der Sender gerade ein Empfangsfenster
+// geoeffnet hat (nach Ereignis- oder SYNC-Paket).
 // ------------------------------------------------------------
-static void transmitCommand(const char* text) {
-    uint8_t packet[80];
-    size_t len = crypto.encrypt(String(text), packet, sizeof(packet));
+static void transmitDownlink(const char* text, const char* oled_label) {
+    uint8_t packet[128];
+    size_t len = rx_legacy
+        ? crypto.encrypt(String(text), packet, sizeof(packet))
+        : crypto.seal(AesCrypto::DIR_GATEWAY, ++tx_counter, String(text),
+                      packet, sizeof(packet));
     if (len == 0) return;
 
     // Dem Sender kurz Zeit geben, von TX auf RX umzuschalten
@@ -226,18 +357,41 @@ static void transmitCommand(const char* text) {
     radio.startReceive();
 
     if (state == RADIOLIB_ERR_NONE) {
-        logUi("Reset-Kommando an Sender uebertragen", "CMD Sent");
+        logUi(String("Downlink gesendet: ") + text, oled_label);
     } else {
-        Serial.print("Fehler: Kommando-Uebertragung, Code ");
+        Serial.print("Fehler: Downlink-Uebertragung, Code ");
         Serial.println(state);
     }
+}
+
+// ------------------------------------------------------------
+// Quittung fuer ein Ereignis mit Nonce senden
+// ------------------------------------------------------------
+static void sendAck(uint32_t nonce) {
+    char msg[16];
+    snprintf(msg, sizeof(msg), "ACK #%08lX", (unsigned long)nonce);
+    transmitDownlink(msg, "ACK Sent");
+}
+
+// ------------------------------------------------------------
+// Ereigniszeile pruefen: akzeptiert "PREFIX" (Altformat) und
+// "PREFIX #NONCE" (Handshake). Nonce 0 bedeutet Altformat.
+// ------------------------------------------------------------
+static bool matchEvent(const String& decoded, const char* prefix, uint32_t& nonce) {
+    nonce = 0;
+    if (!decoded.startsWith(prefix)) return false;
+    int pos = decoded.indexOf('#', strlen(prefix));
+    if (pos >= 0) {
+        nonce = strtoul(decoded.c_str() + pos + 1, nullptr, 16);
+    }
+    return true;
 }
 
 // ------------------------------------------------------------
 // Einzelnes empfangenes Paket entschluesseln und verarbeiten
 // ------------------------------------------------------------
 static void handlePacket() {
-    uint8_t payload[80];
+    uint8_t payload[128];
     size_t len = radio.getPacketLength();
     if (len > sizeof(payload)) len = sizeof(payload);
     int state = radio.readData(payload, len);
@@ -251,41 +405,138 @@ static void handlePacket() {
         return;
     }
 
-    String decoded = crypto.decrypt(payload, len);
-    if (decoded.length() == 0) return;
+    // Gesichertes Format pruefen, Altformat nur waehrend des Uebergangs
+    String decoded;
+    uint8_t dir = 0;
+    uint32_t ctr = 0;
+    if (crypto.open(payload, len, dir, ctr, decoded)) {
+        if (dir != AesCrypto::DIR_SENDER) {
+            Serial.println("Paket mit falscher Richtung verworfen");
+            link_guard.countRejected();
+            return;
+        }
+        if (!link_guard.acceptCounter(ctr)) {
+            Serial.print("Wiederholtes Paket verworfen (Zaehler ");
+            Serial.print(ctr);
+            Serial.println(")");
+            return;
+        }
+        rx_legacy  = false;
+        rx_counter = ctr;
+    } else if (link_guard.legacyAllowed()) {
+        decoded = crypto.decrypt(payload, len);
+        if (decoded.length() == 0) {
+            link_guard.countRejected();
+            return;
+        }
+        link_guard.countLegacy();
+        rx_legacy  = true;
+        rx_counter = 0;
+    } else {
+        Serial.println("Paket verworfen: nicht authentisch");
+        link_guard.countRejected();
+        return;
+    }
 
-    uint32_t now = millis() / 1000;
+    uint32_t nonce = 0;
 
     if (decoded.startsWith("SYNC ")) {
         // Zustandsmeldung des Senders: Portal aktualisieren, keine E-Mail
+        // Format: "SYNC mail,batt,volt,dist[,full,empty,low_mv,high_mv]",
+        // die Schwellwerte fehlen bei alter Sender-Firmware
         unsigned mail = 0, batt = 0, dist = 0;
+        unsigned tf = 0, te = 0, tl = 0, th = 0;
         float volt = 0;
-        if (sscanf(decoded.c_str() + 5, "%u,%u,%f,%u",
-                   &mail, &batt, &volt, &dist) == 4) {
-            portal.updateRemote((uint8_t)mail, (uint8_t)batt, volt, (uint16_t)dist);
+        int n = sscanf(decoded.c_str() + 5, "%u,%u,%f,%u,%u,%u,%u,%u",
+                       &mail, &batt, &volt, &dist, &tf, &te, &tl, &th);
+        if (n >= 4) {
+            SenderThresholds cur;
+            bool has_thr = false;
+            if (n == 8) {
+                char buf[32];
+                snprintf(buf, sizeof(buf), "%u,%u,%u,%u", tf, te, tl, th);
+                has_thr = cur.parse(buf);
+            }
+            portal.updateRemote((uint8_t)mail, (uint8_t)batt, volt, (uint16_t)dist,
+                                has_thr ? &cur : nullptr);
             Serial.print("Sync empfangen: ");
             Serial.println(decoded);
 
-            // Vorgemerktes Reset-Kommando im Empfangsfenster zustellen
+            // Abgleich mit dem Benachrichtigungsstatus
+            if (mail && !mail_notified) {
+                logUi("Post laut Sync ohne Meldung, E-Mail wird nachgeholt", "Valid Alert");
+                queueMailAlert(" (Nachgemeldet: das Ereignispaket kam nicht an.)");
+            } else if (!mail && mail_notified && !burst_mail_evt) {
+                Serial.println("Briefkasten laut Sync leer, Status zurueckgesetzt");
+                setMailNotified(false);
+            }
+            if (batt && !batt_notified) {
+                logUi("Akku laut Sync kritisch ohne Meldung, E-Mail wird nachgeholt", "Batt Alert");
+                queueBattAlert(" (Nachgemeldet: das Ereignispaket kam nicht an.)");
+            } else if (!batt && batt_notified && !burst_batt_evt) {
+                Serial.println("Akku laut Sync in Ordnung, Status zurueckgesetzt");
+                setBattNotified(false);
+            }
+
+            // Vorgemerkte Kommandos im Empfangsfenster zustellen, eines
+            // pro SYNC. Der Sender bestaetigt jedes mit einem neuen SYNC
+            // und lauscht dann erneut, so folgen Reset und Schwellwerte
+            // im selben Zyklus aufeinander.
+            SenderThresholds want;
+            // Gesichertes Format: Challenge = Zaehler dieses SYNC
+            char cmd_prefix[16];
+            if (rx_legacy) {
+                strcpy(cmd_prefix, "CMD ");
+            } else {
+                snprintf(cmd_prefix, sizeof(cmd_prefix), "CMD #%08lX ", (unsigned long)rx_counter);
+            }
             if (portal.resetPending()) {
-                transmitCommand("CMD RESET FLAGS");
+                String cmd = String(cmd_prefix) + "RESET FLAGS";
+                transmitDownlink(cmd.c_str(), "CMD Sent");
                 portal.clearResetPending();
+            } else if (has_thr && !rx_legacy && portal.thresholdsPending(want)) {
+                if (want == cur) {
+                    // Bestaetigung: der Sender meldet die neuen Werte
+                    portal.clearThresholdsPending();
+                    logUi("Schwellwerte vom Sender uebernommen: " + cur.toString(), "Config OK");
+                } else {
+                    // Erst nach Bestaetigung loeschen, sonst naechster Zyklus erneut
+                    String cmd = String(cmd_prefix) + "SET " + want.toString();
+                    transmitDownlink(cmd.c_str(), "CMD Sent");
+                }
             }
         } else {
             Serial.println("Fehler: Sync-Paket nicht lesbar");
         }
 
-    } else if (decoded == "STATUS NEW MAIL") {
-        alert_active = true;
-        alert_time = now;
-        logUi("Neuer Postalarm", "Valid Alert");
-        pending_subject = "Posteinwurf";
-        pending_body = "Die Sensorik meldet einen Einwurf, neue Post liegt zur Abholung bereit.";
+    } else if (matchEvent(decoded, "STATUS NEW MAIL", nonce)) {
+        // Empfang sofort quittieren, der Sender wartet nur kurz
+        if (nonce != 0) sendAck(nonce);
+        burst_mail_evt = true;
+        if (nonce != 0 && nonce == last_evt_nonce) {
+            Serial.println("Duplikat erkannt, nur Quittung wiederholt");
+        } else if (mail_notified) {
+            last_evt_nonce = nonce;
+            Serial.println("Post bereits gemeldet, keine weitere E-Mail");
+        } else {
+            last_evt_nonce = nonce;
+            logUi("Neuer Postalarm", "Valid Alert");
+            queueMailAlert("");
+        }
 
-    } else if (decoded == "STATUS BATTERY LOW") {
-        logUi("Batteriewarnung", "Batt Alert");
-        pending_subject = "Akku kritisch";
-        pending_body = "Die Akkuspannung am Sendemodul ist unter die kritische Schwelle gefallen. Bitte aufladen!";
+    } else if (matchEvent(decoded, "STATUS BATTERY LOW", nonce)) {
+        if (nonce != 0) sendAck(nonce);
+        burst_batt_evt = true;
+        if (nonce != 0 && nonce == last_evt_nonce) {
+            Serial.println("Duplikat erkannt, nur Quittung wiederholt");
+        } else if (batt_notified) {
+            last_evt_nonce = nonce;
+            Serial.println("Akku bereits gemeldet, keine weitere E-Mail");
+        } else {
+            last_evt_nonce = nonce;
+            logUi("Batteriewarnung", "Batt Alert");
+            queueBattAlert("");
+        }
 
     } else {
         Serial.println("Unbekannte Nachricht empfangen");
@@ -302,6 +553,9 @@ void setup() {
         delay(10000);
         ESP.restart();
     }
+    loadNotifyState();
+    link_guard.begin();
+    tx_counter = esp_random();
     uint8_t key[AesCrypto::KEY_LEN];
     if (cfg.readBlob("aes_main", key, sizeof(key)) != AesCrypto::KEY_LEN) {
         Serial.println("Fehler: AES Schluessel ungueltig, Neustart in 10 s");
@@ -328,9 +582,15 @@ void setup() {
     // Web-Portal und mDNS starten
     portal.begin(&cfg, cfg.readString("portal_pass"));
     portal.attachStatusText(&sys_status);
+    portal.attachMailer(mailer);
+    portal.attachWeather(&weather);
+    portal.attachLinkGuard(&link_guard);
+
+    // Aussentemperatur per Open-Meteo, Standort aus der Konfiguration
+    weather.begin(cfg.readString("geo_lat"), cfg.readString("geo_lon"));
     portal.setClimateProvider([](float& temp, float& hum) -> bool {
         if (!bme_ok) return false;
-        temp = bme.readTemperature();
+        temp = readTemperatureCalibrated();
         hum  = bme.readHumidity();
         return true;
     });
@@ -386,7 +646,7 @@ void setup() {
     esp_task_wdt_init(WDT_TIMEOUT_S, true);
     esp_task_wdt_add(NULL);
 
-    logUi("Gateway betriebsbereit", "RX Ready");
+    logUi("Gateway betriebsbereit", idleStatus());
 }
 
 void loop() {
@@ -397,8 +657,8 @@ void loop() {
     portal.handle();
 
     // Statuszeile nach Ablauf der Anzeigedauer zuruecksetzen
-    if (sys_status != "RX Ready" && now > status_until) {
-        sys_status = "RX Ready";
+    if (now > status_until && sys_status != idleStatus()) {
+        sys_status = idleStatus();
         updateScreen();
     }
 
@@ -413,9 +673,12 @@ void loop() {
 
     // Empfangene Pakete verarbeiten. Der Sender schickt Ereignis- und
     // SYNC-Pakete als Burst, daher kurz auf Folgepakete warten, damit
-    // das Reset-Kommando vor dem E-Mail-Versand zugestellt werden kann.
+    // Quittung und Reset-Kommando vor dem E-Mail-Versand zugestellt
+    // werden koennen.
     if (msg_flag) {
         msg_flag = false;
+        burst_mail_evt = false;
+        burst_batt_evt = false;
         handlePacket();
 
         uint32_t burst_start = millis();
@@ -429,15 +692,31 @@ void loop() {
             delay(10);
         }
 
-        // Aufgeschobene E-Mail jetzt versenden
-        if (pending_subject.length() > 0) {
+        // Aufgeschobene E-Mails jetzt versenden
+        if (!pending_mails.empty()) {
             ensureNetwork();
-            mailer->dispatch(recipients, pending_subject, pending_body,
-                [](const String& c, const String& o) { logUi(c, o); });
-            pending_subject = "";
-            pending_body = "";
-            logUi("Sequenz abgeschlossen, zurueck in Bereitschaft", "RX Ready");
+            for (const PendingMail& m : pending_mails) {
+                esp_task_wdt_reset();
+                mailer->dispatch(recipients, m.subject, m.body,
+                    [](const String& c, const String& o) { logUi(c, o); },
+                    "Ereignis");
+            }
+            pending_mails.clear();
+            logUi("Sequenz abgeschlossen, zurueck in Bereitschaft", idleStatus());
         }
+    }
+
+    // Testmail aus dem Portal. Nur ausserhalb eines Paket-Bursts, damit
+    // Quittungen und Kommandos fuer den Sender Vorrang haben.
+    if (portal.testMailPending() && !msg_flag) {
+        ensureNetwork();
+        mailer->dispatch(recipients, "Testmail Briefkastensensor",
+            "Dies ist eine Testnachricht aus dem Web-Portal des Gateways. "
+            "Der E-Mail-Versand funktioniert.",
+            [](const String& c, const String& o) { logUi(c, o); },
+            "Test");
+        portal.clearTestMail();
+        logUi("Testmail abgeschlossen, zurueck in Bereitschaft", idleStatus());
     }
 
     delay(20);

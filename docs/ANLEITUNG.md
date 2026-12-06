@@ -80,6 +80,8 @@ Das Gateway zuerst einrichten, damit es bereitsteht, sobald der Sender das erste
    ```
    Der Sender durchläuft sofort einen kompletten Messzyklus: Spannung und Distanz erscheinen im Monitor, dann "Sende Sync: SYNC ...", das zweisekündige Empfangsfenster und "Wechsle in Deep Sleep". Im Portal müssen jetzt Spannung, Distanz und Flags sichtbar sein.
 
+   Wurde der Sender neu provisioniert, während das Gateway schon in Betrieb war, beginnt sein Paketzähler wieder bei 1. Das Gateway verwirft seine Pakete dann als Wiederholung ("Wiederholtes Paket verworfen" im Gateway-Log). Abhilfe: im Portal unter System → Gateway "Sender neu anlernen" klicken und RST am Sender drücken. Bei der Erstinbetriebnahme ist das nicht nötig.
+
    Hinweis: Im Deep Sleep ist der Chip für Uploads nicht ansprechbar. Für erneutes Flashen die RST-Taste drücken (der Upload startet dann während der Bootphase) oder den Download-Modus wie oben erzwingen.
 
 ## 5. Funktionstest vor dem Einbau
@@ -90,11 +92,14 @@ Das Gateway zuerst einrichten, damit es bereitsteht, sobald der Sender das erste
 
 ## 6. Alltagsbetrieb und Stolpersteine
 
-- Der Sender meldet sich stündlich per SYNC; "Letzter Kontakt" im Portal sollte nie deutlich über 60 Minuten steigen. Tut er es doch, ist Akku oder Funkstrecke zu prüfen.
-- Ein Klick auf den Reset-Button wirkt erst beim nächsten stündlichen Kontakt (maximal 1 h Verzögerung); das ist konstruktionsbedingt, da der Sender dazwischen tief schläft.
-- Konfigurationsänderungen im Portal (WLAN, SMTP, Empfänger) lösen einen Neustart des Gateways aus. Der AES-Schlüssel ist bewusst nur über eine erneute Provisionierung änderbar und muss dann auf BEIDEN Chips erneuert werden.
+- Der Sender meldet sich alle zwei Stunden per SYNC; "Letzter Kontakt" im Portal sollte nie deutlich über 120 Minuten steigen. Tut er es doch, ist Akku oder Funkstrecke zu prüfen.
+- Ein Klick auf den Reset-Button wirkt erst beim nächsten Kontakt des Senders (maximal 2 h Verzögerung); das ist konstruktionsbedingt, da der Sender dazwischen tief schläft.
+- Außentemperatur und Heizgradstunden: Im Portal unter System → Konfiguration Breiten- und Längengrad des Wohnorts eintragen (z. B. per Rechtsklick in Google Maps, Komma oder Punkt als Dezimaltrennzeichen). Das Gateway fragt die Temperatur alle 15 Minuten bei Open-Meteo ab; der Status steht unter System → Gateway → Wetterabfrage. Tageswerte werden um Mitternacht (Ortszeit) im Flash gespeichert und überstehen Stromausfälle; der laufende Tag und der 24-h-Verlauf überstehen nur Neustarts.
+- Konfigurationsänderungen im Portal (WLAN, SMTP, Empfänger, Standort) lösen einen Neustart des Gateways aus. Der AES-Schlüssel ist bewusst nur über eine erneute Provisionierung änderbar und muss dann auf BEIDEN Chips erneuert werden.
 - Ein Power-Cycle des Senders (Akku ab und wieder an) setzt beide Flags auf null.
-- Schlägt der E-Mail-Versand mit TLS-Fehlern fehl, zuerst prüfen, ob im Bootlog "Systemzeit gesetzt" erscheint (NTP braucht Internetzugang). Bleibt es bei Fehlern, könnte Google die Zertifikatskette gewechselt haben; dann `src/gateway/gts_root_r1.h` gemäß README aktualisieren.
+- Reihenfolge bei Updates, die das Funkformat betreffen: immer zuerst das Gateway, dann den Sender. Das Gateway nimmt das alte Format eines alten Senders an, bis das erste gesicherte Paket eintrifft, und sperrt es danach. Ein neuer Sender mit altem Gateway kommuniziert nicht. Auch ein Zurückspielen einer alten Gateway-Firmware trennt die Verbindung zum aktuellen Sender.
+- Schlägt der E-Mail-Versand mit TLS-Fehlern fehl, zuerst prüfen, ob im Bootlog "Systemzeit gesetzt" erscheint (NTP braucht Internetzugang). Bleibt es bei Fehlern, könnte Google die Zertifikatskette gewechselt haben; dann `src/gateway/google_roots.h` gemäß README aktualisieren. Die genaue Fehlerursache von mbedtls steht im Versandprotokoll des Portals.
+- Firmware-Update ohne USB: `pio run -e gateway` bauen, dann im Portal unter "Firmware-Update" die Datei `.pio/build/gateway/firmware.bin` hochladen (oder `briefkastensensor-gateway-*.bin` aus einem GitHub-Release). Das Gateway lehnt Dateien ohne Gateway-Kennung ab (z. B. die Sender-Firmware) und startet nach erfolgreichem Update neu; "Installierte Version" zeigt danach den neuen Build-Zeitpunkt. Konfiguration und Firmware-Update sind mit dem Portal-Passwort geschützt (Benutzer `admin`); es lässt sich in der `.env` (`PORTAL_PASS`) oder direkt im Portal unter "Konfiguration" setzen. Solange keins gesetzt ist, kann jedes Gerät im WLAN beides ändern. Anzeige, Testmail und Flag-Reset funktionieren immer ohne Anmeldung. Startet eine neue Firmware nicht sauber, hilft nur das Flashen per USB.
 - Upload schlägt fehl / Port nicht gefunden: anderes USB-Kabel testen, Download-Modus erzwingen (PRG halten, RST tippen, PRG loslassen), unter Windows Treiber prüfen. Wählt PlatformIO den falschen Port, diesen explizit angeben: `--upload-port COM5` (Windows) bzw. `--upload-port /dev/ttyUSB0` (Linux).
 - "Could not open COM5, the port doesn't exist" bzw. "Zugriff verweigert": meist hält ein anderes Programm (z. B. ein noch offener serieller Monitor oder Thonny) den Port belegt. Programm schließen und Upload wiederholen.
 
@@ -104,6 +109,7 @@ Das Gateway zuerst einrichten, damit es bereitsteht, sobald der Sender das erste
 pio run -e provision -t erase     Flash vollständig löschen (einmalig pro Board)
 pio run -e provision -t upload    Zugangsdaten aus der .env in den NVS schreiben
 pio run -e gateway -t upload      Gateway-Firmware flashen
+pio run -e gateway                Gateway-Firmware nur bauen (für Portal-Update)
 pio run -e sender -t upload       Sender-Firmware flashen
 pio device monitor -b 115200      Serielle Ausgabe ansehen (Strg+C beendet)
 ```
