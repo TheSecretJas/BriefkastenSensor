@@ -55,10 +55,22 @@ struct RtcBattRing {
     uint16_t mv[BATT_LOG_LEN];
 };
 
+// Noch nicht versendete Benachrichtigungen (z. B. waehrend eines
+// WLAN- oder Internetausfalls). Uebersteht Neustarts, damit keine
+// Meldung verloren geht. kind: siehe main_gateway.cpp
+static const uint8_t RTC_MAIL_QUEUE_LEN = 8;
+struct RtcMailQueue {
+    uint32_t magic;
+    uint8_t  count;
+    uint8_t  kind[RTC_MAIL_QUEUE_LEN];
+    uint8_t  reserved[3];
+};
+
 struct RtcStore {
     RtcClimateRing climate;
     RtcDayAcc      day;
     RtcBattRing    batt;
+    RtcMailQueue   mails;
     // Neue Bereiche hier anhaengen
 };
 

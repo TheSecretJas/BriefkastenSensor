@@ -57,6 +57,7 @@
 #include "web_portal.h"
 #include "weather_client.h"
 #include "link_guard.h"
+#include "rtc_store.h"
 
 // ------------------------------------------------------------
 // Pinbelegung (identisch zur MicroPython-Version)
@@ -77,7 +78,17 @@ static const int PIN_LORA_DIO1 = 14;
 static const int PIN_LORA_RST  = 12;
 static const int PIN_LORA_BUSY = 13;
 
-static const uint32_t WDT_TIMEOUT_S = 15;
+// Watchdog: groesser als die laengste blockierende Netzwerkoperation
+// (TCP-Verbindungsaufbau 15 s plus DNS bei ausgefallenem Internet)
+static const uint32_t WDT_TIMEOUT_S = 30;
+
+// WLAN-Neuverbindung: Versuch alle 30 s, nach 30 min ohne WLAN
+// Neustart als letzte Massnahme (Warteschlange und Verlaeufe bleiben)
+static const uint32_t WIFI_RETRY_MS  = 30UL * 1000UL;
+static const uint32_t WIFI_REBOOT_MS = 30UL * 60UL * 1000UL;
+
+// Abstand der Versandwiederholung nach einem Fehlschlag
+static const uint32_t MAIL_RETRY_MS  = 10UL * 60UL * 1000UL;
 static const uint32_t ALERT_HOLD_S  = 60;   // Anzeigedauer des Postalarms
 
 // Temperaturkorrektur des BME280, ermittelt durch Vergleich mit einem
@@ -131,15 +142,25 @@ bool batt_notified = false;
 bool burst_mail_evt = false;
 bool burst_batt_evt = false;
 
-// Aufgeschobener E-Mail-Versand: wird erst nach dem Abarbeiten
-// eines Paket-Bursts ausgefuehrt, damit Quittung und Reset-Kommando
-// die Empfangsfenster des Senders nicht verpassen
-// Mehrere Ereignisse pro Burst moeglich (Akku und Post), daher Liste.
-struct PendingMail {
-    String subject;
-    String body;
-};
-std::vector<PendingMail> pending_mails;
+// WLAN-Ueberwachung: Zugangsdaten fuer die Neuverbindung, Zustand
+String   wifi_ssid;
+String   wifi_pass;
+bool     wifi_up         = false;
+uint32_t wifi_down_since = 0;  // millis() beim Verbindungsverlust
+uint32_t wifi_last_try   = 0;  // millis() des letzten Neuverbindungsversuchs
+uint16_t wifi_outages    = 0;  // Ausfaelle seit Neustart (Portal-Diagnose)
+
+// Warteschlange der E-Mails im RTC-RAM (rtc_store.h). Der Versand
+// laeuft erst nach einem Paket-Burst, damit Quittung und Kommandos die
+// Empfangsfenster des Senders nicht verpassen, und wird bei WLAN- oder
+// Internetausfall spaeter wiederholt. Ein Neustart verliert nichts.
+static const uint8_t  MAIL_POST = 1;
+static const uint8_t  MAIL_BATT = 2;
+static const uint8_t  MAIL_LATE = 0x80;  // nachgemeldet per SYNC
+static const uint32_t MAILQ_MAGIC = 0x4D51A001;
+static RtcMailQueue&  mail_queue  = rtc_store.mails;
+uint32_t mail_retry_at = 0;  // millis() des naechsten Versuchs, 0 = sofort
+uint8_t  mail_failures = 0;
 
 // RX-Flag wird in der Interruptroutine gesetzt
 volatile bool msg_flag = false;
@@ -210,6 +231,7 @@ static void logUi(const String& console_text, const String& oled_text = "",
 // statt "RX Ready" (max. 21 Zeichen)
 // ------------------------------------------------------------
 static String idleStatus() {
+    if (!wifi_up) return mail_notified ? "Post da, kein WLAN" : "Kein WLAN";
     if (mail_notified && batt_notified) return "Post da, Akku laden";
     if (mail_notified) return "Post im Briefkasten";
     if (batt_notified) return "Akku laden";
@@ -251,17 +273,65 @@ static void setBattNotified(bool v) {
     updateScreen();
 }
 
-static void queueMailAlert(const char* note) {
+// ------------------------------------------------------------
+// E-Mail-Warteschlange
+// ------------------------------------------------------------
+static void initMailQueue() {
+    if (mail_queue.magic != MAILQ_MAGIC || mail_queue.count > RTC_MAIL_QUEUE_LEN) {
+        memset(&mail_queue, 0, sizeof(mail_queue));
+        mail_queue.magic = MAILQ_MAGIC;
+    } else if (mail_queue.count > 0) {
+        Serial.print("E-Mail-Warteschlange: ");
+        Serial.print(mail_queue.count);
+        Serial.println(" offene Meldung(en) aus dem RTC-RAM uebernommen");
+    }
+}
+
+static void enqueueMail(uint8_t kind) {
+    if (mail_queue.count >= RTC_MAIL_QUEUE_LEN) {
+        Serial.println("Fehler: E-Mail-Warteschlange voll, Meldung verworfen");
+        return;
+    }
+    mail_queue.kind[mail_queue.count++] = kind;
+}
+
+static void removeMailAt(uint8_t idx) {
+    for (uint8_t i = idx; i + 1 < mail_queue.count; i++) {
+        mail_queue.kind[i] = mail_queue.kind[i + 1];
+    }
+    mail_queue.count--;
+}
+
+// Ueberholte Meldungen entfernen (z. B. Kasten inzwischen geleert)
+static void dropMails(uint8_t base) {
+    for (uint8_t i = mail_queue.count; i > 0; i--) {
+        if ((mail_queue.kind[i - 1] & 0x7F) == base) {
+            removeMailAt(i - 1);
+            Serial.println("Unversendete Meldung ist ueberholt und wurde verworfen");
+        }
+    }
+}
+
+static void mailText(uint8_t kind, String& subject, String& body) {
+    if ((kind & 0x7F) == MAIL_BATT) {
+        subject = "Akku kritisch";
+        body = "Die Akkuspannung am Sendemodul ist unter die kritische Schwelle gefallen. Bitte aufladen!";
+    } else {
+        subject = "Posteinwurf";
+        body = "Die Sensorik meldet einen Einwurf, neue Post liegt zur Abholung bereit.";
+    }
+    if (kind & MAIL_LATE) body += " (Nachgemeldet: das Ereignispaket kam nicht an.)";
+}
+
+static void queueMailAlert(bool late) {
     alert_active = true;
     alert_time = millis() / 1000;
-    pending_mails.push_back({"Posteinwurf",
-        String("Die Sensorik meldet einen Einwurf, neue Post liegt zur Abholung bereit.") + note});
+    enqueueMail(MAIL_POST | (late ? MAIL_LATE : 0));
     setMailNotified(true);
 }
 
-static void queueBattAlert(const char* note) {
-    pending_mails.push_back({"Akku kritisch",
-        String("Die Akkuspannung am Sendemodul ist unter die kritische Schwelle gefallen. Bitte aufladen!") + note});
+static void queueBattAlert(bool late) {
+    enqueueMail(MAIL_BATT | (late ? MAIL_LATE : 0));
     setBattNotified(true);
 }
 
@@ -269,12 +339,18 @@ static void queueBattAlert(const char* note) {
 // WLAN-Verbindung mit Wiederholversuchen aufbauen
 // ------------------------------------------------------------
 static void initWlan() {
-    String ssid = cfg.readString("wifi_ssid");
-    String pwd  = cfg.readString("wifi_pass");
+    wifi_ssid = cfg.readString("wifi_ssid");
+    wifi_pass = cfg.readString("wifi_pass");
+    const String& ssid = wifi_ssid;
+    const String& pwd  = wifi_pass;
+    wifi_down_since = millis();
+    wifi_last_try   = millis();
     if (ssid.length() == 0) {
         Serial.println("Fehler: WLAN Zugangsdaten fehlen");
         return;
     }
+    // Zugangsdaten nicht zusaetzlich im WLAN-Treiber-NVS ablegen
+    WiFi.persistent(false);
 
     for (int attempt = 1; attempt <= 3; attempt++) {
         Serial.print("WLAN Verbindungsversuch ");
@@ -293,11 +369,61 @@ static void initWlan() {
         }
         if (WiFi.status() == WL_CONNECTED) {
             Serial.println("WLAN erfolgreich verbunden");
+            wifi_up = true;
             return;
         }
         Serial.println("Verbindung fehlgeschlagen, neuer Versuch");
     }
-    Serial.println("Fehler: Kritischer WLAN Ausfall");
+    // Kein Abbruch: LoRa-Empfang laeuft weiter, superviseWifi() versucht
+    // es im Betrieb alle 30 s erneut (z. B. Router startet noch)
+    Serial.println("Fehler: WLAN nicht erreichbar, weitere Versuche im Betrieb");
+    wifi_down_since = millis();
+    wifi_last_try   = millis();
+}
+
+// ------------------------------------------------------------
+// WLAN im Betrieb ueberwachen. Der Arduino-Core verbindet sich nur
+// bei einigen Trennungsgruenden selbst neu; meldet sich der Router
+// z. B. beim Neustart ordentlich ab, bleibt das Gateway sonst dauerhaft
+// getrennt. Daher hier aktiv und ohne Blockieren neu verbinden.
+// ------------------------------------------------------------
+static void syncClockAsync();
+
+static void superviseWifi() {
+    uint32_t now = millis();
+    if (WiFi.status() == WL_CONNECTED) {
+        if (!wifi_up) {
+            wifi_up = true;
+            if (wifi_outages > 0) {
+                portal.setWifiStats(wifi_outages, (now - wifi_down_since) / 1000UL);
+            }
+            logUi(String("WLAN wieder verbunden, IP ") + WiFi.localIP().toString(), "WLAN OK", 5);
+            portal.onNetworkRestored();
+            syncClockAsync();
+            mail_retry_at = 0;  // offene E-Mails sofort versuchen
+        }
+        return;
+    }
+    if (wifi_up) {
+        wifi_up = false;
+        wifi_outages++;
+        wifi_down_since = now;
+        wifi_last_try   = now;
+        logUi("WLAN getrennt, versuche Neuverbindung", "WLAN lost", 5);
+    }
+    if (wifi_ssid.length() == 0) return;
+    if (now - wifi_last_try >= WIFI_RETRY_MS) {
+        wifi_last_try = now;
+        Serial.println("WLAN Neuverbindungsversuch");
+        WiFi.disconnect();
+        delay(100);
+        WiFi.begin(wifi_ssid.c_str(), wifi_pass.c_str());
+    }
+    if (now - wifi_down_since >= WIFI_REBOOT_MS) {
+        logUi("WLAN seit 30 min nicht erreichbar, Neustart", "WLAN Reboot");
+        delay(500);
+        ESP.restart();
+    }
 }
 
 // ------------------------------------------------------------
@@ -305,13 +431,19 @@ static void initWlan() {
 // die TLS-Zertifikatspruefung des SMTP-Clients: ohne gueltige
 // Systemzeit schlaegt die Gueltigkeitspruefung des Zertifikats fehl.
 // ------------------------------------------------------------
-static void syncClock() {
-    if (WiFi.status() != WL_CONNECTED) return;
-
-    Serial.println("Starte NTP Zeitsynchronisation");
+// SNTP (neu) starten, ohne zu warten. SNTP synchronisiert danach
+// selbststaendig im Hintergrund, auch wenn das Netz erst spaeter kommt.
+static void syncClockAsync() {
     // Zeitzone Mitteleuropa mit Sommerzeit: Tagesgrenzen der
     // Klimastatistik und Zeitangaben im Log in Ortszeit
     configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org", "time.nist.gov");
+}
+
+static void syncClock() {
+    syncClockAsync();
+    if (WiFi.status() != WL_CONNECTED) return;
+
+    Serial.println("Starte NTP Zeitsynchronisation");
 
     // Bis zu 15 Sekunden auf eine plausible Zeit warten
     time_t now = 0;
@@ -327,16 +459,6 @@ static void syncClock() {
     Serial.println("Warnung: NTP fehlgeschlagen, E-Mail-Versand wird scheitern");
 }
 
-// ------------------------------------------------------------
-// Verbindungspruefung, bei Ausfall harter Neustart
-// ------------------------------------------------------------
-static void ensureNetwork() {
-    if (WiFi.status() != WL_CONNECTED) {
-        logUi("WLAN verloren, starte System neu", "WLAN Error");
-        delay(2000);
-        ESP.restart();
-    }
-}
 
 // ------------------------------------------------------------
 // Verschluesselten Downlink an den Sender uebertragen.
@@ -465,17 +587,19 @@ static void handlePacket() {
             // Abgleich mit dem Benachrichtigungsstatus
             if (mail && !mail_notified) {
                 logUi("Post laut Sync ohne Meldung, E-Mail wird nachgeholt", "Valid Alert");
-                queueMailAlert(" (Nachgemeldet: das Ereignispaket kam nicht an.)");
+                queueMailAlert(true);
             } else if (!mail && mail_notified && !burst_mail_evt) {
                 Serial.println("Briefkasten laut Sync leer, Status zurueckgesetzt");
                 setMailNotified(false);
+                dropMails(MAIL_POST);
             }
             if (batt && !batt_notified) {
                 logUi("Akku laut Sync kritisch ohne Meldung, E-Mail wird nachgeholt", "Batt Alert");
-                queueBattAlert(" (Nachgemeldet: das Ereignispaket kam nicht an.)");
+                queueBattAlert(true);
             } else if (!batt && batt_notified && !burst_batt_evt) {
                 Serial.println("Akku laut Sync in Ordnung, Status zurueckgesetzt");
                 setBattNotified(false);
+                dropMails(MAIL_BATT);
             }
 
             // Vorgemerkte Kommandos im Empfangsfenster zustellen, eines
@@ -521,7 +645,7 @@ static void handlePacket() {
         } else {
             last_evt_nonce = nonce;
             logUi("Neuer Postalarm", "Valid Alert");
-            queueMailAlert("");
+            queueMailAlert(false);
         }
 
     } else if (matchEvent(decoded, "STATUS BATTERY LOW", nonce)) {
@@ -535,7 +659,7 @@ static void handlePacket() {
         } else {
             last_evt_nonce = nonce;
             logUi("Batteriewarnung", "Batt Alert");
-            queueBattAlert("");
+            queueBattAlert(false);
         }
 
     } else {
@@ -554,6 +678,7 @@ void setup() {
         ESP.restart();
     }
     loadNotifyState();
+    initMailQueue();
     link_guard.begin();
     tx_counter = esp_random();
     uint8_t key[AesCrypto::KEY_LEN];
@@ -649,11 +774,45 @@ void setup() {
     logUi("Gateway betriebsbereit", idleStatus());
 }
 
+// ------------------------------------------------------------
+// Offene E-Mails der Reihe nach versenden. Schlaegt ein Versand fehl
+// (WLAN da, aber Internet weg), wird es nach MAIL_RETRY_MS mit weniger
+// Versuchen erneut probiert, damit der LoRa-Empfang nicht lange blockiert.
+// ------------------------------------------------------------
+static void processMailQueue() {
+    if (mail_queue.count == 0 || !wifi_up) return;
+    if (mail_retry_at != 0 && (int32_t)(millis() - mail_retry_at) < 0) return;
+
+    while (mail_queue.count > 0) {
+        esp_task_wdt_reset();
+        String subject, body;
+        mailText(mail_queue.kind[0], subject, body);
+        bool ok = mailer->dispatch(recipients, subject, body,
+            [](const String& c, const String& o) { logUi(c, o); },
+            mail_failures ? "Wiederholung" : "Ereignis",
+            mail_failures ? 2 : 5);
+        if (!ok) {
+            mail_failures++;
+            mail_retry_at = millis() + MAIL_RETRY_MS;
+            if (mail_retry_at == 0) mail_retry_at = 1;
+            logUi("Versand fehlgeschlagen, neuer Versuch in 10 min", "Mail Retry 10m");
+            return;
+        }
+        removeMailAt(0);
+        mail_failures = 0;
+        mail_retry_at = 0;
+        // Waehrend des Versands eingetroffenes Paket zuerst verarbeiten
+        if (msg_flag) return;
+    }
+    logUi("Sequenz abgeschlossen, zurueck in Bereitschaft", idleStatus());
+}
+
 void loop() {
     static uint32_t last_update = 0;
     uint32_t now = millis() / 1000;
 
     esp_task_wdt_reset();
+    superviseWifi();
     portal.handle();
 
     // Statuszeile nach Ablauf der Anzeigedauer zuruecksetzen
@@ -691,25 +850,14 @@ void loop() {
             }
             delay(10);
         }
-
-        // Aufgeschobene E-Mails jetzt versenden
-        if (!pending_mails.empty()) {
-            ensureNetwork();
-            for (const PendingMail& m : pending_mails) {
-                esp_task_wdt_reset();
-                mailer->dispatch(recipients, m.subject, m.body,
-                    [](const String& c, const String& o) { logUi(c, o); },
-                    "Ereignis");
-            }
-            pending_mails.clear();
-            logUi("Sequenz abgeschlossen, zurueck in Bereitschaft", idleStatus());
-        }
     }
+
+    // Offene E-Mails versenden (nach dem Burst, nur mit WLAN)
+    if (!msg_flag) processMailQueue();
 
     // Testmail aus dem Portal. Nur ausserhalb eines Paket-Bursts, damit
     // Quittungen und Kommandos fuer den Sender Vorrang haben.
     if (portal.testMailPending() && !msg_flag) {
-        ensureNetwork();
         mailer->dispatch(recipients, "Testmail Briefkastensensor",
             "Dies ist eine Testnachricht aus dem Web-Portal des Gateways. "
             "Der E-Mail-Versand funktioniert.",

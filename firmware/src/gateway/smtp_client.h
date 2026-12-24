@@ -42,14 +42,15 @@ public:
 
     SmtpClient(const String& user, const String& password);
 
-    // Sendet eine E-Mail an alle Empfaenger, bis zu fuenf Versuche.
-    // Jeder Aufruf ersetzt das Protokoll des letzten Versandzyklus.
-    // Rueckgabe: true bei Erfolg.
+    // Sendet eine E-Mail an alle Empfaenger, bis zu max_attempts
+    // Versuche. Jeder Aufruf ersetzt das Protokoll des letzten
+    // Versandzyklus. Rueckgabe: true bei Erfolg.
     bool dispatch(const std::vector<String>& targets,
                   const String& subject,
                   const String& body,
                   LogCallback log_cb = nullptr,
-                  const String& source = "Ereignis");
+                  const String& source = "Ereignis",
+                  int max_attempts = 5);
 
     // Protokoll des zuletzt ausgefuehrten Versandzyklus
     const MailLog& lastLog() const { return log_; }
