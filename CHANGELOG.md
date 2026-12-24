@@ -2,6 +2,14 @@
 All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
+### Fixed
+* **WiFi Reconnect:** The gateway did not reconnect after a WiFi outage. The Arduino core only reconnects automatically for some disconnect reasons; when the router deauthenticated clients (e.g. on a reboot), or when WiFi was not available at boot, the gateway stayed offline until a manual restart. It now checks the connection in the main loop, retries every 30 s without blocking LoRa reception, restarts mDNS and SNTP after reconnecting, and only reboots as a last resort after 30 minutes without WiFi.
+* **Mails Lost During Outages:** A pending mail used to trigger a restart when WiFi was down, which discarded it. Mails are now kept in a queue in RTC memory (survives restarts) and sent once WiFi is back; failed sends (internet down) are retried every 10 minutes. Obsolete queued mails are dropped when the sender reports the flag as cleared.
+* **Watchdog During Internet Outage:** A hanging TLS handshake (default timeout 120 s) or slow DNS could exceed the 15 s watchdog and reboot the gateway. Handshake timeout is now 15 s, the watchdog 30 s.
+* **Clock After Boot Without WiFi:** SNTP is now configured even if WiFi is not available at boot, so the time is set as soon as the network returns.
+
+### Added
+* **WiFi Diagnostics:** The portal shows signal strength, WiFi outages since restart with the duration of the last one, and the reason of the last restart (power on, software, watchdog, crash, brownout). The OLED shows "Kein WLAN" while disconnected.
 
 ## [3.0.0] - 2026-12-06
 ### Upgrade Notes

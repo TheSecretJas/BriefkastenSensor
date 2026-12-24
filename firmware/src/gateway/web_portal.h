@@ -52,6 +52,15 @@ public:
     // Muss zyklisch aus der Hauptschleife aufgerufen werden
     void handle();
 
+    // Nach einer WLAN-Neuverbindung aufrufen (startet mDNS neu)
+    void onNetworkRestored();
+
+    // WLAN-Ausfaelle seit Neustart und Dauer des letzten (Diagnose)
+    void setWifiStats(uint16_t outages, uint32_t last_outage_s) {
+        wifi_outages_ = outages;
+        wifi_last_outage_s_ = last_outage_s;
+    }
+
     // Aktualisiert den angezeigten Zustand des Sendemoduls
     // thr = nullptr, wenn das SYNC keine Schwellwerte enthielt
     void updateRemote(uint8_t mail, uint8_t batt, float voltage, uint16_t distance,
@@ -88,6 +97,7 @@ public:
 
 private:
     bool requireAuth();
+    void startMdns();
     void handleRoot();
     void handleApiStatus();
     void handleApiReset();
@@ -118,6 +128,8 @@ private:
     BatteryLog      batt_log_;
     bool            test_pending_ = false;
     bool            thr_pending_  = false;
+    uint16_t        wifi_outages_ = 0;
+    uint32_t        wifi_last_outage_s_ = 0;
     SenderThresholds thr_want_;
 
     // Zustand eines laufenden Firmware-Uploads

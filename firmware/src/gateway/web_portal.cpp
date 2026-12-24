@@ -13,6 +13,7 @@
 #include <Update.h>
 #include "esp_task_wdt.h"
 #include <Preferences.h>
+#include "esp_system.h"
 
 static const char* MDNS_HOSTNAME = "briefkastensensor";
 
@@ -30,6 +31,21 @@ static const size_t FW_ID_LEN = sizeof(FW_ID) - 1;
 
 // Build-Zeitpunkt als einfache Versionskennung im Portal
 static const char FW_BUILD[] = __DATE__ " " __TIME__;
+
+// Grund des letzten Neustarts, fuer die Fehlersuche im Portal
+static const char* resetReasonText() {
+    switch (esp_reset_reason()) {
+        case ESP_RST_POWERON:  return "Einschalten";
+        case ESP_RST_SW:       return "Software (Update, Konfiguration, WLAN)";
+        case ESP_RST_PANIC:    return "Absturz";
+        case ESP_RST_INT_WDT:
+        case ESP_RST_TASK_WDT:
+        case ESP_RST_WDT:      return "Watchdog";
+        case ESP_RST_BROWNOUT: return "Unterspannung";
+        case ESP_RST_EXT:      return "Reset-Taste";
+        default:               return "unbekannt";
+    }
+}
 
 // Systemzeit nur nutzen, wenn NTP bereits eine plausible Zeit geliefert hat
 static bool clockValid(time_t& now) {
@@ -187,6 +203,8 @@ static const char PAGE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
  <div class="row"><span>Laufzeit seit Neustart</span><span class="val" id="uptime">-</span></div>
  <div class="row"><span>Wetterabfrage</span><span class="val" id="wx">-</span></div>
  <div class="row"><span>Firmware (Build)</span><span class="val" id="fw">-</span></div>
+ <div class="row"><span>WLAN</span><span class="val" id="wifi">-</span></div>
+ <div class="row"><span>Letzter Neustart</span><span class="val" id="rst">-</span></div>
  <div class="row"><span>Funkschutz</span><span class="val" id="lnk">-</span></div>
  <div class="row"><span>Verworfene Funkpakete</span><span class="val" id="lnkDrop">-</span></div>
  <p class="hint" id="lnkHint"></p>
@@ -310,6 +328,8 @@ async function poll(){
   $('pwHint').textContent=d.pw_set?"":
    "Noch kein Portal-Passwort gesetzt: Konfiguration und Firmware sind f\u00FCr alle im WLAN \u00E4nderbar.";
   showThr(d);
+  $('wifi').textContent=d.rssi+" dBm, "+(d.wifi_outages?(d.wifi_outages==1?"1 Ausfall":d.wifi_outages+" Ausf\u00E4lle")+" seit Neustart, zuletzt "+fmtDur(d.wifi_last_outage_s):"keine Ausf\u00E4lle seit Neustart");
+  $('rst').textContent=d.reset_reason;
   const wv=d.thr?d.thr[2]/1000:null;
   if(wv!==warnV){warnV=wv;loadBattery();}
   $('bWarn').textContent=warnV?warnV.toFixed(2)+" V":"-";
@@ -680,7 +700,12 @@ bool WebPortal::begin(NvsConfig* cfg, const String& password) {
         }
     }
 
-    // mDNS: Portal unter http://briefkastensensor.local/ erreichbar
+    startMdns();
+    return true;
+}
+
+// mDNS: Portal unter http://briefkastensensor.local/ erreichbar
+void WebPortal::startMdns() {
     if (MDNS.begin(MDNS_HOSTNAME)) {
         MDNS.addService("http", "tcp", 80);
         Serial.print("Portal erreichbar unter http://");
@@ -691,7 +716,14 @@ bool WebPortal::begin(NvsConfig* cfg, const String& password) {
         Serial.print("mDNS nicht verfuegbar, Portal unter http://");
         Serial.println(WiFi.localIP());
     }
-    return true;
+}
+
+// Nach einer WLAN-Neuverbindung mDNS neu starten, damit der Name
+// briefkastensensor.local sicher wieder (mit ggf. neuer IP) antwortet.
+// Der Webserver selbst laeuft weiter.
+void WebPortal::onNetworkRestored() {
+    MDNS.end();
+    startMdns();
 }
 
 void WebPortal::handle() {
@@ -851,6 +883,10 @@ void WebPortal::handleApiStatus() {
     json += ",\"pw_set\":" + String(pass_.length() > 0 ? "true" : "false");
     json += ",\"uptime_s\":" + String(millis() / 1000UL);
     if (link_) json += String(",") + link_->statusJson();
+    json += ",\"rssi\":" + String(WiFi.RSSI());
+    json += ",\"wifi_outages\":" + String(wifi_outages_);
+    json += ",\"wifi_last_outage_s\":" + String(wifi_last_outage_s_);
+    json += ",\"reset_reason\":\"" + String(resetReasonText()) + "\"";
 
     // Aussentemperatur (Open-Meteo)
     float out = 0;

@@ -20,7 +20,6 @@ static uint32_t unixNow() {
 }
 
 static const uint32_t SMTP_TIMEOUT_MS = 15000;
-static const int      MAX_RETRIES     = 5;
 
 SmtpClient::SmtpClient(const String& user, const String& password)
     : user_(user), pass_(password) {}
@@ -66,7 +65,8 @@ bool SmtpClient::dispatch(const std::vector<String>& targets,
                           const String& subject,
                           const String& body,
                           LogCallback log_cb,
-                          const String& source) {
+                          const String& source,
+                          int max_attempts) {
     auto logEvent = [&](const String& console_text, const String& oled_text) {
         if (log_cb) {
             log_cb(console_text, oled_text);
@@ -92,7 +92,7 @@ bool SmtpClient::dispatch(const std::vector<String>& targets,
         return false;
     }
 
-    for (int attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+    for (int attempt = 1; attempt <= max_attempts; attempt++) {
         logEvent("SMTP Versuch " + String(attempt), "SMTP Try " + String(attempt));
 
         WiFiClientSecure tls;
@@ -101,6 +101,10 @@ bool SmtpClient::dispatch(const std::vector<String>& targets,
         // per NTP, sonst schlaegt die Gueltigkeitspruefung fehl.
         tls.setCACert(GOOGLE_ROOT_CAS);
         tls.setTimeout(SMTP_TIMEOUT_MS / 1000);
+        // TLS-Handshake begrenzen (Standard 120 s): haengt die Verbindung
+        // bei halb ausgefallenem Internet, wuerde sonst der Watchdog
+        // das Gateway neu starten
+        tls.setHandshakeTimeout(15);
 
         MailAttempt rec;
         rec.nr = (uint8_t)attempt;
@@ -186,7 +190,7 @@ bool SmtpClient::dispatch(const std::vector<String>& targets,
         }
 
         logEvent("SMTP Fehler: " + rec.err, "SMTP Err " + String(attempt));
-        if (attempt < MAX_RETRIES) {
+        if (attempt < max_attempts) {
             for (int i = 0; i < 10; i++) {
                 esp_task_wdt_reset();
                 delay(500);
